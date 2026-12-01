@@ -3,6 +3,7 @@ import {
   localhostAllowedHostnames, localhostAllowedOrigins,
 } from "@modelcontextprotocol/server";
 import { OAuthProvider } from "@cloudflare/workers-oauth-provider";
+import { boundRegistrationBody, REGISTRATION_PATH } from "./oauth-registration.js";
 import { z } from "zod";
 import { noteReferencesAsset, referencedAssetPaths } from "./references.js";
 import { readKeys, refreshReadKeys, syncReadKeys } from "./read-keys.js";
@@ -755,13 +756,13 @@ const defaultHandler = {
   },
 };
 
-export default new OAuthProvider({
+const oauthProvider = new OAuthProvider({
   apiRoute: "/mcp",
   apiHandler: mcpApiHandler,
   defaultHandler,
   authorizeEndpoint: "/authorize",
   tokenEndpoint: "/oauth/token",
-  clientRegistrationEndpoint: "/oauth/register",
+  clientRegistrationEndpoint: REGISTRATION_PATH,
   scopesSupported: [OAUTH_SCOPE],
   allowPlainPKCE: false,
   allowImplicitFlow: false,
@@ -773,3 +774,14 @@ export default new OAuthProvider({
   // When resourceMetadata is omitted, the provider derives the public origin
   // and canonical /mcp resource from each request instead of hard-coding a deployment URL.
 });
+
+export default {
+  async fetch(request, env, ctx) {
+    if (request.method === "POST" && new URL(request.url).pathname === REGISTRATION_PATH) {
+      const bounded = await boundRegistrationBody(request, ctx);
+      if (bounded instanceof Response) return bounded;
+      request = bounded;
+    }
+    return oauthProvider.fetch(request, env, ctx);
+  },
+};
