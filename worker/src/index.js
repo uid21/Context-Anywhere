@@ -6,7 +6,12 @@ import { OAuthProvider } from "@cloudflare/workers-oauth-provider";
 import { boundRegistrationBody, REGISTRATION_PATH } from "./oauth-registration.js";
 import { z } from "zod";
 import { noteReferencesAsset, referencedAssetPaths } from "./references.js";
+import {
+  backfillIndex, beginNoteMutation, finishNoteMutation, indexedRecent, indexedSearch, indexReady, repairPendingNote, searchObject,
+} from "./mirror-index.js";
 import { readKeys, refreshReadKeys, syncReadKeys } from "./read-keys.js";
+import { configuredDataset, datasetEnvironment, isSourceCredential } from "./datasets.js";
+import { beginManifestWrite, finishManifestWrite, readManifest, rebuildManifestVersion } from "./manifest-version.js";
 import { authorizationRedirect, escapeHtml, html, OAUTH_REFRESH_TOKEN_TTL } from "./oauth-response.js";
 
 const JSON_HEADERS = {
@@ -137,6 +142,7 @@ function authorizationMode(request, env) {
   const token = bearer(request);
   if (!token) return null;
   const read = readKeys(env).find(key => key.value === token);
+  if ((read || token === env.MIRROR_TOKEN) && isSourceCredential(env, token)) return null;
   if (token === env.MIRROR_TOKEN) return read ? null : "write";
   if (read) return read.slot;
   return null;
@@ -276,6 +282,7 @@ function conflictResponse(current, reason = "remote version changed") {
 
 async function recentNotes(env, days, limit) {
   const since = Date.now() - days * 86400000;
+  if (await indexReady(env)) return indexedRecent(env, since, limit);
   const objects = await listAll(env, NOTE_PREFIX);
   return objects
     .map((object) => ({
@@ -289,25 +296,16 @@ async function recentNotes(env, days, limit) {
 
 async function searchNotes(env, query, limit) {
   const q = query.trim().toLowerCase();
+  if (await indexReady(env)) return indexedSearch(env, q, limit);
   const objects = await listAll(env, NOTE_PREFIX);
   const matches = [];
   for (const object of objects) {
     if (matches.length >= limit) break;
     const path = object.key.slice(NOTE_PREFIX.length);
-    const pathHit = path.toLowerCase().includes(q);
     const note = await env.AI_MIRROR.get(object.key);
     if (!note) continue;
-    const text = await note.text();
-    const lower = text.toLowerCase();
-    const bodyHit = lower.includes(q);
-    if (!pathHit && !bodyHit) continue;
-    const index = lower.indexOf(q);
-    const start = Math.max(0, index < 0 ? 0 : index - 160);
-    matches.push({
-      path,
-      mtime: Number(object.customMetadata?.mtime || 0),
-      snippet: text.slice(start, start + 700),
-    });
+    const match = await searchObject(path, note, q);
+    if (match) matches.push(match);
   }
   return matches;
 }
@@ -320,16 +318,26 @@ function pdfOptedIn(content) {
 async function listNoteAttachments(env, notePath) {
   const note = await getNote(env, notePath);
   if (!note) return [];
-  const objects = await listAll(env, ASSET_PREFIX);
-  const paths = objects.map(object => object.key.slice(ASSET_PREFIX.length));
+  if (!note.content.includes("[[") && !note.content.includes("](")) return [];
   // Old clients submit Markdown alone. New clients also send Obsidian's
   // exact destinations, so ambiguous basenames resolve as they do locally.
-  const index = await env.AI_MIRROR.get(`references/${notePath}`);
-  const candidates = index?.customMetadata?.noteHash === note.hash ? await index.json() : paths;
-  const referenced = referencedAssetPaths(note.content, notePath, candidates);
+  const exact = await exactAttachmentPaths(env, notePath, note.hash);
+  const legacyObjects = exact === null ? await listAll(env, ASSET_PREFIX) : [];
+  const candidates = exact ?? legacyObjects.map(object => object.key.slice(ASSET_PREFIX.length));
   const allowPdf = pdfOptedIn(note.content);
+  const referenced = [...referencedAssetPaths(note.content, notePath, candidates)]
+    .filter(path => allowPdf || !path.toLowerCase().endsWith(".pdf"));
+  const objects = [];
+  if (exact === null) {
+    const selected = new Set(referenced);
+    objects.push(...legacyObjects.filter(object => selected.has(object.key.slice(ASSET_PREFIX.length))));
+  } else {
+    for (let offset = 0; offset < referenced.length; offset += 16) {
+      const page = await Promise.all(referenced.slice(offset, offset + 16).map(path => env.AI_MIRROR.head(assetKey(path))));
+      objects.push(...page.filter(Boolean));
+    }
+  }
   return objects
-    .filter((object, index) => referenced.has(paths[index]) && (allowPdf || !paths[index].toLowerCase().endsWith(".pdf")))
     .map((object) => ({
       path: object.key.slice(ASSET_PREFIX.length),
       contentType: object.customMetadata?.contentType || "application/octet-stream",
@@ -337,6 +345,16 @@ async function listNoteAttachments(env, notePath) {
       mtime: Number(object.customMetadata?.mtime || 0),
     }))
     .sort((a, b) => a.path.localeCompare(b.path));
+}
+
+async function exactAttachmentPaths(env, notePath, noteHash) {
+  const index = await env.AI_MIRROR.get(`references/${notePath}`);
+  if (!index) return null;
+  if (index.customMetadata?.noteHash !== noteHash) {
+    await index.body.cancel();
+    return null;
+  }
+  return index.json();
 }
 
 function arrayBufferToBase64(buffer) {
@@ -448,13 +466,27 @@ function createMirrorServer(env) {
 }
 
 async function handleRest(request, env, url, auth) {
+  if (request.method === "POST" && url.pathname === "/admin/manifest/rebuild") {
+    if (auth !== "write") return json({ error: "write token required" }, 403);
+    if (!env.MIRROR_INDEX) return json({ error: "MIRROR_INDEX is unbound" }, 409);
+    if (request.headers.get("X-Mirror-Writers-Drained") !== "1") return json({ error: "drain writers before rebuilding" }, 409);
+    return json(await rebuildManifestVersion(env));
+  }
+  if (request.method === "POST" && url.pathname === "/admin/index/backfill") {
+    if (auth !== "write") return json({ error: "write token required" }, 403);
+    if (!env.MIRROR_INDEX) return json({ error: "MIRROR_INDEX is unbound" }, 409);
+    return json(await backfillIndex(env, url.searchParams.get("restart") === "1", url.searchParams.get("limit")));
+  }
   if (request.method === "GET" && url.pathname === "/health") {
+    if (env.MIRROR_DATASET_ID !== "default") {
+      return json({ ok: true, service: "obsidian-ai-mirror", dataset: env.MIRROR_DATASET_ID });
+    }
     return json({ ok: true, service: "obsidian-ai-mirror", mcp: "/mcp", readKeySlots: 2, readKeySyncVersion: 1,
       ...(typeof auth === "number" ? { readKeySlot: auth } : {}) });
   }
 
   if (request.method === "GET" && url.pathname === "/sync/manifest") {
-    return json(await syncManifest(env));
+    return readManifest(request, env, syncManifest, json);
   }
 
   if (request.method === "GET" && url.pathname === "/recent") {
@@ -511,9 +543,12 @@ async function handleRest(request, env, url, auth) {
       }
     }
     if (existing?.customMetadata?.hash === hash) {
+      await repairPendingNote(env, path);
       return json({ ok: true, unchanged: true, path, mtime: metadataNumber(existing, "mtime"), version: metadataNumber(existing, "version", 1), hash });
     }
     const version = currentVersion + 1;
+    const indexTicket = await beginNoteMutation(env, path, existing, tombstone);
+    const manifestTicket = await beginManifestWrite(env);
     await env.AI_MIRROR.put(noteKey(path), body.content, {
       httpMetadata: { contentType: "text/markdown; charset=utf-8" },
       customMetadata: {
@@ -521,9 +556,12 @@ async function handleRest(request, env, url, auth) {
         version: String(version),
         hash,
         deviceId: sync.deviceId,
+        ...(indexTicket ? { indexTicket } : {}),
       },
     });
     await env.AI_MIRROR.delete(tombstoneKey);
+    await finishManifestWrite(env, manifestTicket);
+    await finishNoteMutation(env, path, indexTicket);
     return json({ ok: true, path, mtime: sync.mtime, version, hash, deviceId: sync.deviceId });
   }
 
@@ -544,15 +582,20 @@ async function handleRest(request, env, url, auth) {
       return conflictResponse({ path, version: currentVersion, mtime: currentMtime }, "remote is newer");
     }
     const version = currentVersion + 1;
+    const indexTicket = await beginNoteMutation(env, path, existing, tombstone);
+    const manifestTicket = await beginManifestWrite(env);
     await env.AI_MIRROR.put(tombstoneKey, "", {
       customMetadata: {
         mtime: String(sync.mtime),
         version: String(version),
         hash: "",
         deviceId: sync.deviceId,
+        ...(indexTicket ? { indexTicket } : {}),
       },
     });
     await env.AI_MIRROR.delete([`references/${path}`, key]);
+    await finishManifestWrite(env, manifestTicket);
+    await finishNoteMutation(env, path, indexTicket);
     return json({ ok: true, path, deleted: true, mtime: sync.mtime, version, deviceId: sync.deviceId });
   }
 
@@ -579,7 +622,7 @@ async function handleRest(request, env, url, auth) {
     return new Response(object.body, { headers });
   }
 
-  if (request.method === "PUT" && url.pathname === "/asset") {
+  if ((request.method === "PUT" || request.method === "POST") && url.pathname === "/asset") {
     if (auth !== "write") return json({ error: "write token required" }, 403);
     const policy = attachmentPolicy(url.searchParams.get("path"));
     const sourceNote = cleanNotePath(url.searchParams.get("note"));
@@ -591,15 +634,25 @@ async function handleRest(request, env, url, auth) {
 
     const note = await getNote(env, sourceNote);
     if (!note) return json({ error: "source note must be mirrored first" }, 409);
-    if (!noteReferencesAsset(note.content, sourceNote, policy.path)) {
+    const exactPaths = await exactAttachmentPaths(env, sourceNote, note.hash);
+    if ((exactPaths && !exactPaths.includes(policy.path)) || !noteReferencesAsset(note.content, sourceNote, policy.path)) {
       return json({ error: "source note does not reference this attachment" }, 409);
     }
     if (policy.mode === "pdf" && !pdfOptedIn(note.content)) {
       return json({ error: "PDF requires ai-attachments: true in note frontmatter" }, 403);
     }
 
-    const bytes = await request.arrayBuffer();
-    if (!bytes.byteLength || bytes.byteLength > policy.maxBytes) return json({ error: "invalid attachment size" }, 413);
+    const checking = request.method === "POST";
+    let bytes;
+    let hash;
+    if (checking) {
+      hash = request.headers.get("x-mirror-check-hash") || "";
+      if (!/^[0-9a-f]{64}$/.test(hash) || length > 0) return json({ error: "invalid attachment check" }, 400);
+    } else {
+      bytes = await request.arrayBuffer();
+      if (!bytes.byteLength || bytes.byteLength > policy.maxBytes) return json({ error: "invalid attachment size" }, 413);
+      hash = await sha256Hex(bytes);
+    }
     const sync = incomingSyncFields({
       deviceId: request.headers.get("x-mirror-device"),
       baseVersion: request.headers.get("x-mirror-base-version"),
@@ -607,29 +660,48 @@ async function handleRest(request, env, url, auth) {
     });
     const key = assetKey(policy.path);
     const tombstoneKey = assetTombstoneKey(policy.path);
-    const [existing, tombstone] = await Promise.all([env.AI_MIRROR.head(key), env.AI_MIRROR.head(tombstoneKey)]);
-    const currentVersion = Math.max(metadataNumber(existing, "version"), metadataNumber(tombstone, "version"));
-    const currentMtime = Math.max(metadataNumber(existing, "mtime"), metadataNumber(tombstone, "mtime"));
-    if (sync.baseVersion && sync.baseVersion !== currentVersion) {
-      return conflictResponse({ path: policy.path, version: currentVersion, mtime: currentMtime });
+    async function readCurrent() {
+      const [existing, tombstone] = await Promise.all([env.AI_MIRROR.head(key), env.AI_MIRROR.head(tombstoneKey)]);
+      const version = Math.max(metadataNumber(existing, "version"), metadataNumber(tombstone, "version"));
+      const mtime = Math.max(metadataNumber(existing, "mtime"), metadataNumber(tombstone, "mtime"));
+      const current = { path: policy.path, version, mtime };
+      let response;
+      if (sync.baseVersion && sync.baseVersion !== version) {
+        response = conflictResponse(current);
+      } else if (mtime > sync.mtime) {
+        response = conflictResponse(current, "remote is newer");
+      } else if (!tombstone && existing?.customMetadata?.hash === hash && existing.customMetadata.contentType === contentType) {
+        response = json({ ok: true, unchanged: true, ...syncMetadata(existing, ASSET_PREFIX),
+          sourceNote: existing.customMetadata.sourceNote, size: existing.size });
+      }
+      return { existing, current, response };
     }
-    if (currentMtime > sync.mtime) {
-      return conflictResponse({ path: policy.path, version: currentVersion, mtime: currentMtime }, "remote is newer");
-    }
-    await env.AI_MIRROR.put(assetKey(policy.path), bytes, {
+    const { existing, current, response } = await readCurrent();
+    if (response) return response;
+    if (checking) return json({ bodyRequired: true, version: current.version }, 412);
+    const version = current.version + 1;
+    const ticket = await beginManifestWrite(env);
+    const written = await env.AI_MIRROR.put(key, bytes, {
+      onlyIf: existing ? { etagMatches: existing.etag } : new Headers({ "If-None-Match": "*" }),
       httpMetadata: { contentType },
       customMetadata: {
         contentType,
         mtime: String(sync.mtime),
-        version: String(currentVersion + 1),
-        hash: await sha256Hex(bytes),
+        version: String(version),
+        hash,
         deviceId: sync.deviceId,
         size: String(bytes.byteLength),
         sourceNote,
       },
     });
+    if (!written) {
+      await finishManifestWrite(env, ticket, false);
+      const latest = await readCurrent();
+      return latest.response || conflictResponse(latest.current);
+    }
     await env.AI_MIRROR.delete(tombstoneKey);
-    return json({ ok: true, path: policy.path, sourceNote, size: bytes.byteLength, mtime: sync.mtime, version: currentVersion + 1, deviceId: sync.deviceId });
+    await finishManifestWrite(env, ticket);
+    return json({ ok: true, path: policy.path, sourceNote, size: bytes.byteLength, mtime: sync.mtime, version, hash, deviceId: sync.deviceId });
   }
 
   if (request.method === "DELETE" && url.pathname === "/asset") {
@@ -649,6 +721,7 @@ async function handleRest(request, env, url, auth) {
       return conflictResponse({ path: policy.path, version: currentVersion, mtime: currentMtime }, "remote is newer");
     }
     const version = currentVersion + 1;
+    const manifestTicket = await beginManifestWrite(env);
     await env.AI_MIRROR.put(tombstoneKey, "", {
       customMetadata: {
         mtime: String(sync.mtime),
@@ -658,6 +731,7 @@ async function handleRest(request, env, url, auth) {
       },
     });
     await env.AI_MIRROR.delete(key);
+    await finishManifestWrite(env, manifestTicket);
     return json({ ok: true, path: policy.path, deleted: true, mtime: sync.mtime, version, deviceId: sync.deviceId });
   }
 
@@ -693,7 +767,7 @@ async function handleAuthorization(request, env) {
   }
 
   const password = String(form.get("password") || "");
-  const matches = await Promise.all(readKeys(env).filter(key => key.value !== env.MIRROR_TOKEN)
+  const matches = await Promise.all(readKeys(env).filter(key => key.value !== env.MIRROR_TOKEN && !isSourceCredential(env, key.value))
     .map(key => secureSecretEqual(password, key.value)));
   if (!matches.includes(true)) {
     return renderAuthorizationPage(request, client, crypto.randomUUID(), "读取密码不正确。", 401);
@@ -730,7 +804,7 @@ const mcpApiHandler = {
       ...localhostAllowedOrigins(), ...(workersDev ? [url.hostname] : []),
     ]);
     if (hostRejection || originRejection) return hostRejection || originRejection;
-    const response = await createMcpHandler(() => createMirrorServer(env), {
+    const response = await createMcpHandler(() => createMirrorServer(datasetEnvironment(env, "default", env.AI_MIRROR)), {
       maxRequestBodySize: MAX_MCP_REQUEST_BYTES,
       legacy: "stateless",
     }).fetch(request);
@@ -744,13 +818,24 @@ const defaultHandler = {
     const url = new URL(request.url);
     if (url.pathname === "/authorize") return handleAuthorization(request, env);
 
+    if (url.pathname.startsWith("/datasets/")) {
+      const match = /^\/datasets\/([^/]+)(\/.*)$/.exec(url.pathname);
+      const token = bearer(request);
+      const dataset = match && token && configuredDataset(env, match[1]);
+      if (!dataset) return json({ error: "unauthorized" }, 401);
+      const [read, write] = await Promise.all([secureSecretEqual(token, dataset.read), secureSecretEqual(token, dataset.write)]);
+      if (!read && !write) return json({ error: "unauthorized" }, 401);
+      url.pathname = match[2];
+      return handleRest(request, dataset.env, url, write ? "write" : "read");
+    }
+
     const auth = authorizationMode(request, env);
     if (url.pathname === "/admin/read-keys/sync") {
       const status = await syncReadKeys(request, env, auth === "write");
       return json({ ok: status === 200 }, status, status === 405 ? { allow: "POST" } : {});
     }
     if (!auth) return json({ error: "unauthorized" }, 401);
-    const response = await handleRest(request, env, url, auth);
+    const response = await handleRest(request, datasetEnvironment(env, "default", env.AI_MIRROR), url, auth);
     if (response.ok) refreshReadKeys(env, ctx);
     return response;
   },

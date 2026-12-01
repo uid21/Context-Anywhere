@@ -41,6 +41,14 @@
 
 ## 同步一篇笔记，再让 AI 读取
 
+### 可选的搜索索引和多个数据来源
+
+数据量增长后，可以给这个 Worker 加一个专用 D1 数据库，绑定名为 `MIRROR_INDEX`。D1 保存可从镜像重建的可检索文本和路径，访问权限应与 AI 镜像一致。在实际部署配置中保留原来的 R2、OAuth KV、密钥和版本元数据绑定。部署后，使用该数据集的写凭据向 `POST /admin/index/backfill` 发送空请求，持续调用到返回 `done: true`。首次回填结束后，旧笔记也会用到索引。
+
+每个新增来源可以选择同一个桶或另一个专用桶，并分别配置读写凭据。已有插件和 OAuth MCP 继续连接默认镜像。来源路由、额外绑定和重建步骤见[后台协议](PROTOCOL.md)及[配置示例](../worker/wrangler.example.toml)。
+
+### 在设备上验证
+
 1. 在要同步的知识库安装并启用 [AI Bridge](https://community.obsidian.md/plugins/ai-bridge)。打开插件设置，填写 Worker 根地址（例如 `https://my-mirror.example.workers.dev`）和上传凭据。每行填写一个要共享的库内文件夹或笔记路径。列表留空时，所有符合条件的 Markdown 都会进入同步范围。
 2. 测试连接，执行一次完整同步。要同步附件，打开附件选项。AI 可读受支持的图片。要让 AI 读取 PDF，请在引用它的笔记属性中设置 `ai-attachments: true`。
 3. 在 AI 客户端添加远程 MCP，填写 **Worker 地址加 `/mcp`**，选择 OAuth，在镜像授权页输入读取密码。让它查找刚同步的笔记。[Gemini 连接说明](https://support.google.com/gemini/answer/17209137)

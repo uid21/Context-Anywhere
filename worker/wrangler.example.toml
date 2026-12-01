@@ -17,3 +17,20 @@ bucket_name = "replace-with-your-r2-bucket-name"
 [[kv_namespaces]]
 binding = "OAUTH_KV"
 id = "replace-with-your-kv-namespace-id"
+
+# To enable indexed search and recent-note queries, bind a D1 database and
+# initialize each dataset through POST /admin/index/backfill (docs/PROTOCOL.md).
+# [[d1_databases]]
+# binding = "MIRROR_INDEX"
+# database_name = "replace-with-your-index-name"
+# database_id = "replace-with-your-index-database-id"
+
+# Optional REST datasets. Add these blocks to the deployed Worker's config.
+# Each ID also needs distinct DATASET_<ID>_READ_KEY and DATASET_<ID>_WRITE_TOKEN
+# Worker secrets. Keep their values out of this file.
+# [vars]
+# MIRROR_DATASETS = { work = "AI_MIRROR", archive = "AI_MIRROR_ARCHIVE" }
+#
+# [[r2_buckets]]
+# binding = "AI_MIRROR_ARCHIVE"
+# bucket_name = "replace-with-your-extra-r2-bucket-name"

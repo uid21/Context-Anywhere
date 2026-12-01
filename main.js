@@ -675,6 +675,7 @@ function normalizeSettings(raw = {}) {
     maxAttachmentMiB: clampNumber(merged.maxAttachmentMiB, 1, SERVER_MAX_ATTACHMENT_MIB, 8),
     lastPeriodicSyncAt: Math.max(0, Number(merged.lastPeriodicSyncAt) || 0),
     retryAttachmentNotes: Array.isArray(raw == null ? void 0 : raw.retryAttachmentNotes) ? raw.retryAttachmentNotes.filter((path) => typeof path === "string") : [],
+    oneWayAssetHashes: recordObject(raw == null ? void 0 : raw.oneWayAssetHashes),
     bidirectionalEnabled: merged.bidirectionalEnabled === true,
     deviceId: String(merged.deviceId || "").trim(),
     deviceName: String(merged.deviceName || "").trim(),
@@ -767,6 +768,21 @@ async function sha256Hex(value) {
 function responseJson(response) {
   return (response == null ? void 0 : response.json) && typeof response.json === "object" ? response.json : {};
 }
+function enqueueUpload(jobs, path, operation, file, optionsKey) {
+  const previous = jobs.get(path);
+  if (file && (previous == null ? void 0 : previous.waiting) && previous.file === file && previous.optionsKey === optionsKey) return previous.promise;
+  const job = { waiting: true, file, optionsKey };
+  const ready = previous ? previous.promise.catch(() => {
+  }) : Promise.resolve();
+  job.promise = ready.then(() => {
+    job.waiting = false;
+    return operation();
+  }).finally(() => {
+    if (jobs.get(path) === job) jobs.delete(path);
+  });
+  jobs.set(path, job);
+  return job.promise;
+}
 var AIBridgePlugin = class extends import_obsidian.Plugin {
   async onload() {
     this.settings = normalizeSettings(await this.loadData());
@@ -776,6 +792,7 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
     this.t = createTranslator(this.locale);
     this.timers = /* @__PURE__ */ new Map();
     this.inFlightNotes = /* @__PURE__ */ new Map();
+    this.inFlightAssets = /* @__PURE__ */ new Map();
     this.fullSyncPromise = null;
     this.bidirectionalPromise = null;
     this.bidirectionalTimer = null;
@@ -976,50 +993,82 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
     }
     return Array.from(found.values());
   }
-  async uploadAttachment(note, attachment, baseVersion = 0) {
+  async uploadAttachment(note, attachment, baseVersion = 0, options = {}) {
+    const path = attachment.path;
+    const source = note.path;
+    return enqueueUpload(this.inFlightAssets, path, () => this.uploadAttachmentNow(source, path, attachment, baseVersion, options));
+  }
+  async uploadAttachmentNow(source, path, attachment, baseVersion, { oneWay, snapshot }) {
     var _a, _b;
     const maxBytes = this.settings.maxAttachmentMiB * 1024 * 1024;
     if ((((_a = attachment.stat) == null ? void 0 : _a.size) || 0) > maxBytes) return { uploaded: 0, skipped: 1 };
     const mime = ATTACHMENT_MIME[attachment.extension.toLowerCase()];
-    const binary = await this.app.vault.readBinary(attachment);
-    const query = `?path=${encodeURIComponent(attachment.path)}&note=${encodeURIComponent(note.path)}`;
-    const response = await this.api(`/asset${query}`, {
-      method: "PUT",
-      headers: {
-        "Content-Type": mime,
-        "X-Mirror-Mtime": String(((_b = attachment.stat) == null ? void 0 : _b.mtime) || Date.now()),
-        "X-Mirror-Device": this.settings.deviceId,
-        "X-Mirror-Base-Version": String(baseVersion || 0)
-      },
-      body: binary
-    });
+    const mtime = (snapshot == null ? void 0 : snapshot.mtime) || ((_b = attachment.stat) == null ? void 0 : _b.mtime) || Date.now();
+    const binary = (snapshot == null ? void 0 : snapshot.binary) || await this.app.vault.readBinary(attachment);
+    if (binary.byteLength > maxBytes) return { uploaded: 0, skipped: 1 };
+    const route = `/asset?path=${encodeURIComponent(path)}&note=${encodeURIComponent(source)}`;
+    const headers = {
+      "Content-Type": mime,
+      "X-Mirror-Mtime": String(mtime),
+      "X-Mirror-Device": this.settings.deviceId,
+      "X-Mirror-Base-Version": String(baseVersion || 0)
+    };
+    const receipts = this.settings.oneWayAssetHashes;
+    const previousHash = receipts[path];
+    const retry = oneWay && this.settings.retryAttachmentNotes.includes(source);
+    let response;
+    if (oneWay && (previousHash || retry)) {
+      const hash = await sha256Hex(binary);
+      if (hash === previousHash || retry) {
+        response = await this.api(route, { method: "POST", headers: { ...headers, "X-Mirror-Check-Hash": hash } });
+        if (response.status === 412 && responseJson(response).bodyRequired === true) {
+          headers["X-Mirror-Base-Version"] = String(responseJson(response).version || 0);
+          response = null;
+        } else if (response.status === 404 || response.status === 405) {
+          response = null;
+        } else if (response.status >= 200 && response.status < 300 && (response.status !== 200 || responseJson(response).unchanged !== true || responseJson(response).hash !== hash)) {
+          throw new Error("Invalid attachment check response");
+        }
+      }
+    }
+    if (!response) response = await this.api(route, { method: "PUT", headers, body: binary });
     if (response.status < 200 || response.status >= 300) {
       throw new Error(this.t("error.attachmentUploadFailed", {
         path: attachment.path,
         status: response.status
       }));
     }
-    return { uploaded: 1, skipped: 0, remote: responseJson(response) };
+    const remote = responseJson(response);
+    const receiptChanged = oneWay && previousHash !== remote.hash;
+    if (receiptChanged) {
+      if (remote.hash) receipts[path] = remote.hash;
+      else delete receipts[path];
+    }
+    return { uploaded: remote.unchanged ? 0 : 1, skipped: 0, remote, receiptChanged };
   }
   async pushFile(file, baseVersion = 0, includeAttachments = true) {
     if (!this.shouldMirror(file)) return { uploaded: 0, skipped: 0, attachmentFailures: 0 };
-    const existing = this.inFlightNotes.get(file.path);
-    if (existing) return existing;
-    const job = this.pushFileNow(file, baseVersion, includeAttachments).finally(() => this.inFlightNotes.delete(file.path));
-    this.inFlightNotes.set(file.path, job);
-    return job;
+    return enqueueUpload(
+      this.inFlightNotes,
+      file.path,
+      () => this.pushFileNow(file, baseVersion, includeAttachments),
+      file,
+      `${baseVersion}/${includeAttachments}`
+    );
   }
   async pushFileNow(file, baseVersion = 0, includeAttachments = true) {
     var _a;
+    const path = file.path;
+    const mtime = ((_a = file.stat) == null ? void 0 : _a.mtime) || Date.now();
     const content = await this.app.vault.read(file);
     const attachments = this.settings.syncAttachments ? this.getReferencedAttachments(file) : null;
     const response = await this.api("/note", {
       method: "PUT",
       body: JSON.stringify({
-        path: file.path,
+        path,
         content,
         attachmentPaths: this.app.metadataCache.getFileCache(file) ? attachments == null ? void 0 : attachments.map((attachment) => attachment.path) : void 0,
-        mtime: ((_a = file.stat) == null ? void 0 : _a.mtime) || Date.now(),
+        mtime,
         deviceId: this.settings.deviceId,
         baseVersion
       })
@@ -1027,9 +1076,11 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
     if (response.status < 200 || response.status >= 300) throw new Error(`HTTP ${response.status}`);
     const totals = { uploaded: 0, skipped: 0, attachmentFailures: 0 };
     if (!this.settings.syncAttachments || !includeAttachments) return { ...totals, remote: responseJson(response) };
+    let receiptChanged = false;
     for (const attachment of attachments || []) {
       try {
-        const result = await this.uploadAttachment(file, attachment);
+        const result = await this.uploadAttachment({ path }, attachment, 0, { oneWay: true });
+        if (result.receiptChanged) receiptChanged = true;
         totals.uploaded += result.uploaded;
         totals.skipped += result.skipped;
       } catch (error) {
@@ -1038,10 +1089,11 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
       }
     }
     const retry = this.settings.retryAttachmentNotes;
-    if (Boolean(totals.attachmentFailures) !== retry.includes(file.path)) {
-      this.settings.retryAttachmentNotes = totals.attachmentFailures ? [...retry, file.path] : retry.filter((path) => path !== file.path);
-      await this.persistSettings();
+    const retryChanged = Boolean(totals.attachmentFailures) !== retry.includes(path);
+    if (retryChanged) {
+      this.settings.retryAttachmentNotes = totals.attachmentFailures ? [...retry, path] : retry.filter((item) => item !== path);
     }
+    if (receiptChanged || retryChanged) await this.persistSettings();
     return { ...totals, remote: responseJson(response) };
   }
   async deleteRemote(path, options = {}) {
@@ -1069,6 +1121,10 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
     const response = await this.api(`/asset?${params.toString()}`, { method: "DELETE" });
     if (response.status !== 404 && (response.status < 200 || response.status >= 300)) {
       throw new Error(`HTTP ${response.status}`);
+    }
+    if (Object.hasOwn(this.settings.oneWayAssetHashes, path)) {
+      delete this.settings.oneWayAssetHashes[path];
+      await this.persistSettings();
     }
     return responseJson(response);
   }
@@ -1139,10 +1195,22 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
     }
   }
   async fetchSyncManifest() {
-    const response = await this.api("/sync/manifest");
+    const endpoint = this.normalizeBase();
+    const token = this.settings.token;
+    const cached = this.manifestCache;
+    const sameSource = cached && cached.endpoint === endpoint && cached.token === token;
+    if (!sameSource) this.manifestCache = null;
+    const response = await this.api("/sync/manifest", sameSource ? { headers: { "If-None-Match": cached.etag } } : {});
+    if (endpoint !== this.normalizeBase() || token !== this.settings.token) {
+      throw new Error("Sync settings changed while reading the manifest");
+    }
+    if (response.status === 304 && sameSource) return JSON.parse(cached.body);
+    this.manifestCache = null;
     if (response.status < 200 || response.status >= 300) throw new Error(`Manifest HTTP ${response.status}`);
     const manifest = responseJson(response);
     if (manifest.schema !== 1 || !Array.isArray(manifest.notes)) throw new Error("Unsupported sync manifest");
+    const etag = new Headers(response.headers).get("etag");
+    if (etag) this.manifestCache = { endpoint, token, etag, body: response.text || JSON.stringify(manifest) };
     return manifest;
   }
   async syncNotes(manifest, totals) {
@@ -1260,7 +1328,7 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
       if (decision.action === "upload") {
         let result;
         try {
-          result = await this.uploadAttachment(localItem.sourceNote, localItem.file, Number(((_a = decision.cloud) == null ? void 0 : _a.version) || 0));
+          result = await this.uploadAttachment(localItem.sourceNote, localItem.file, Number(((_a = decision.cloud) == null ? void 0 : _a.version) || 0), { snapshot: localItem });
         } catch (error) {
           console.warn("AI Bridge attachment upload failed for", path, String((error == null ? void 0 : error.message) || error));
           totals.attachmentFailures += 1;

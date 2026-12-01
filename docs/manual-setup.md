@@ -41,6 +41,14 @@ Use this route on macOS or Linux, or when you want to manage the Worker yourself
 
 ## Sync a note and read it from your AI
 
+### Optional search index and additional sources
+
+For a growing mirror, bind a dedicated D1 database to the Worker as `MIRROR_INDEX`. D1 holds searchable text and paths that can be rebuilt from the mirror. Give it the same privacy protections as the mirror. Keep the existing R2, OAuth KV, secrets and version metadata bindings in the deployment configuration. After deployment, use the dataset's write credential to send empty requests to `POST /admin/index/backfill` until it returns `done: true`. The completed index includes existing notes.
+
+Each additional source can use the same bucket or a separate bucket with its own read and write credentials. Existing plugins and OAuth MCP clients continue to use the default mirror. See the [backend protocol](PROTOCOL.md) and [configuration example](../worker/wrangler.example.toml) for source routing, bindings and rebuilding.
+
+### Verify on your devices
+
 1. Install and enable [AI Bridge](https://community.obsidian.md/plugins/ai-bridge) in your vault. In its settings, enter the Worker root URL (for example, `https://my-mirror.example.workers.dev`) and the upload token. Specify the folders or notes to share, one vault-relative path per line. An empty list includes all eligible Markdown notes.
 2. Test the connection and run a full sync. To include attachments, enable attachment sync. The Worker lets AI read supported images and allows PDFs when the referring note opts in with `ai-attachments: true` in its frontmatter.
 3. In your AI client, add the Worker URL **with `/mcp` appended**, choose OAuth and enter a read password on the mirror’s authorization page. Ask for a note you just synced. [Connecting Gemini](https://support.google.com/gemini/answer/17209137)

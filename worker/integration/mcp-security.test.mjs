@@ -11,12 +11,12 @@ const payload = process.env.CA_TEST_PAYLOAD || path.join(workerRoot, '.wrangler-
 const readKey = 'synthetic-mirror-read-password';
 const readKey2 = 'synthetic-second-read-password';
 const writeKey = 'synthetic-mirror-write-token';
-async function mirror(t, name) {
+async function mirror(t, name, { r2Buckets = ['AI_MIRROR'], d1Databases = [] } = {}) {
   const options = overrides => convertV4MiniflareOptions({
     host: '127.0.0.1', port: 0, cf: false,
     workers: [{ name, modules: true, scriptPath: payload, compatibilityDate: '2026-08-29',
       compatibilityFlags: ['nodejs_compat', 'global_fetch_strictly_public'],
-      r2Buckets: ['AI_MIRROR'], kvNamespaces: ['OAUTH_KV'],
+      r2Buckets, d1Databases, kvNamespaces: ['OAUTH_KV'],
       bindings: { MIRROR_TOKEN: writeKey, MIRROR_READ_KEY: readKey, ...overrides },
     }],
   });
@@ -28,7 +28,7 @@ async function mirror(t, name) {
   return { mf, origin, request, setBindings, setSecondary: key => setBindings({ MIRROR_READ_KEY_2: key }) };
 }
 async function authorize(app, password = readKey, { redirectUri = 'http://localhost/callback', confidential = false,
-  clientName = 'Security acceptance client' } = {}) {
+  clientName = 'Security acceptance client', deniedPassword } = {}) {
   const discovery = await app.request('/.well-known/oauth-authorization-server');
   assert.equal(discovery.status, 200);
   const metadata = await discovery.json();
@@ -63,6 +63,7 @@ async function authorize(app, password = readKey, { redirectUri = 'http://localh
   assert.equal((await consent({ csrf: 'wrong-csrf' })).status, 403);
   assert.equal((await consent({ password: 'wrong-password' })).status, 401);
   assert.equal((await consent({ password: writeKey })).status, 401);
+  if (deniedPassword) assert.equal((await consent({ password: deniedPassword })).status, 401);
   const approved = await consent({});
   assert.equal(approved.status, 200);
   const html = await approved.text();
@@ -99,6 +100,113 @@ async function rpc(app, token, method, params, extra = {}) {
   return { response, message, text };
 }
 const toolText = result => result.message?.result?.content?.filter(item => item.type === 'text').map(item => item.text).join('\n');
+
+test('dataset REST isolates shared and separate R2 buckets from default OAuth and recovery', { timeout: 45000 }, async t => {
+  const app = await mirror(t, 'dataset-routing', { r2Buckets: ['AI_MIRROR', 'AI_MIRROR_ARCHIVE'], d1Databases: ['MIRROR_INDEX'] });
+  const { tokens } = await authorize(app);
+  const sources = [
+    { id: 'default', prefix: '', bucket: 'AI_MIRROR', root: '', write: writeKey, read: readKey },
+    { id: 'work', prefix: '/datasets/work', bucket: 'AI_MIRROR', root: 'datasets/work/', write: 'synthetic-work-write', read: 'synthetic-work-read' },
+    { id: 'archive', prefix: '/datasets/archive', bucket: 'AI_MIRROR_ARCHIVE', root: 'datasets/archive/', write: 'synthetic-archive-write', read: 'synthetic-archive-read' },
+  ];
+  const settings = { MIRROR_DATASETS: JSON.stringify({ work: 'AI_MIRROR', archive: 'AI_MIRROR_ARCHIVE' }) };
+  for (const source of sources.slice(1)) {
+    settings[`DATASET_${source.id.toUpperCase()}_WRITE_TOKEN`] = source.write;
+    settings[`DATASET_${source.id.toUpperCase()}_READ_KEY`] = source.read;
+  }
+  await app.setBindings(settings);
+  await authorize(app, readKey, { deniedPassword: sources[1].read });
+  const call = (url, credential, init) => app.request(url, { ...init, headers: { ...init?.headers, Authorization: 'Bearer ' + credential } });
+  const manifest = (source, tag) => call(source.prefix + '/sync/manifest', source.read, { headers: tag ? { 'If-None-Match': tag } : {} });
+  for (const source of sources) {
+    source.tag = (await manifest(source)).headers.get('etag');
+    assert.ok(source.tag);
+  }
+  for (const source of sources) {
+    assert.equal((await manifest(source, source.tag)).status, 304);
+    for (const other of sources.filter(candidate => candidate !== source)) {
+      for (const wrong of [other.read, other.write]) assert.equal((await call(source.prefix + '/health', wrong)).status, 401);
+    }
+    const put = { method: 'PUT', body: JSON.stringify({ path: 'same.md', content: source.id + ' ![[image.png]]', attachmentPaths: ['image.png'] }) };
+    assert.equal((await call(source.prefix + '/note', source.read, put)).status, 403);
+    assert.equal((await call(source.prefix + '/note', source.write, put)).status, 200);
+    const afterNote = await manifest(source, source.tag);
+    assert.equal(afterNote.status, 200);
+    const noteTag = afterNote.headers.get('etag');
+    assert.ok(noteTag && noteTag !== source.tag);
+    assert.equal((await call(source.prefix + '/note', source.write, put)).status, 200);
+    assert.equal((await manifest(source, noteTag)).status, 304);
+    const asset = await call(source.prefix + '/asset?note=same.md&path=image.png', source.write, {
+      method: 'PUT', headers: { 'Content-Type': 'image/png' }, body: source.id,
+    });
+    assert.equal(asset.status, 200, source.id + ' ' + await asset.text());
+    const afterAsset = await manifest(source, noteTag);
+    assert.equal(afterAsset.status, 200);
+    source.tag = afterAsset.headers.get('etag');
+    assert.ok(source.tag && source.tag !== noteTag);
+    const sameAsset = await call(source.prefix + '/asset?note=same.md&path=image.png', source.write, {
+      method: 'PUT', headers: { 'Content-Type': 'image/png' }, body: source.id,
+    });
+    assert.equal((await sameAsset.json()).unchanged, true);
+    assert.equal((await manifest(source, source.tag)).status, 304);
+  }
+  for (const source of sources) {
+    const read = async route => (await call(source.prefix + route, source.read)).json();
+    const rebuild = source.prefix + '/admin/index/backfill';
+    assert.equal((await call(rebuild, source.read, { method: 'POST' })).status, 403);
+    const filled = await call(rebuild, source.write, { method: 'POST' });
+    assert.equal((await filled.json()).done, true);
+    for (const candidate of sources) {
+      const { matches } = await read('/search?q=' + candidate.id);
+      assert.deepEqual(matches.map(item => item.path), candidate === source ? ['same.md'] : []);
+    }
+    assert.equal((await read('/note?path=same.md')).content, source.id + ' ![[image.png]]');
+    assert.deepEqual((await read('/sync/manifest')).notes.map(item => item.path), ['same.md']);
+    assert.deepEqual((await read('/assets?note=same.md')).attachments.map(item => item.path), ['image.png']);
+    assert.equal((await (await call(source.prefix + '/asset?path=image.png', source.read)).text()), source.id);
+    if (source.prefix) {
+      assert.equal((await read('/health')).dataset, source.id);
+      assert.equal((await call(source.prefix + '/health', tokens.access_token)).status, 401);
+      assert.equal((await call(source.prefix + '/admin/read-keys/sync', source.write, { method: 'POST' })).status, 404);
+      assert.equal((await call('/admin/read-keys/sync', source.write, { method: 'POST' })).status, 403);
+      assert.equal((await call(source.prefix + '/mcp', source.read, { method: 'POST' })).status, 404);
+    }
+    const bucket = await app.mf.getR2Bucket(source.bucket);
+    assert.equal(await (await bucket.get(source.root + 'notes/same.md')).text(), source.id + ' ![[image.png]]');
+  }
+  const mcp = await rpc(app, tokens.access_token, 'tools/call', { name: 'get_note', arguments: { path: 'same.md' } });
+  assert.equal(JSON.parse(toolText(mcp)).content, 'default ![[image.png]]');
+  for (const invalid of ['default', 'AI_MIRROR', 'OAUTH_KV', 'no_such_source', '%77ork', 'work%2Farchive']) {
+    assert.equal((await call('/datasets/' + invalid + '/health', writeKey)).status, 401);
+  }
+  const work = sources[1];
+  let lastTag = work.tag;
+  for (const route of ['/asset?path=image.png', '/note?path=same.md']) {
+    assert.equal((await call(work.prefix + route, work.write, { method: 'DELETE' })).status, 200);
+    const afterDelete = await manifest(work, lastTag);
+    assert.equal(afterDelete.status, 200);
+    const newTag = afterDelete.headers.get('etag');
+    assert.ok(newTag && newTag !== lastTag);
+    lastTag = newTag;
+    assert.equal((await manifest(sources[2], sources[2].tag)).status, 304);
+  }
+  const deleted = await (await manifest(work)).json();
+  assert.deepEqual(deleted.deletedNotes.map(item => item.path), ['same.md']);
+  assert.deepEqual(deleted.deletedAssets.map(item => item.path), ['image.png']);
+  const rebuild = work.prefix + '/admin/manifest/rebuild';
+  assert.equal((await call(rebuild, work.read, { method: 'POST' })).status, 403);
+  assert.equal((await call(rebuild, work.write, { method: 'POST' })).status, 409);
+  assert.equal((await call(rebuild, work.write, { method: 'POST', headers: { 'X-Mirror-Writers-Drained': '1' } })).status, 200);
+  assert.equal((await manifest(work, lastTag)).status, 200);
+  const shared = await app.mf.getR2Bucket('AI_MIRROR');
+  assert.equal(await shared.head('datasets/work/references/same.md'), null);
+  assert.ok(await shared.head('references/same.md'));
+  assert.equal((await call('/datasets/archive/note?path=same.md', sources[2].read)).status, 200);
+  await app.setBindings({ ...settings, DATASET_WORK_WRITE_TOKEN: readKey });
+  assert.equal((await call('/health', readKey)).status, 401);
+  assert.equal((await call('/datasets/work/health', readKey)).status, 401);
+  assert.equal((await call('/datasets/work/health', work.read)).status, 401);
+});
 
 test('R2 recovery encrypts the live named slots and authenticated activity refreshes later versions', { timeout: 30000 }, async t => {
   const app = await mirror(t, 'read-key-recovery');
