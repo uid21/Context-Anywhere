@@ -76,6 +76,7 @@ const STRINGS = {
     "sync.attachmentsDetail": ", {count} attachments",
     "sync.skippedDetail": ", {count} over-limit attachments skipped",
     "sync.failedDetail": ", {count} failed",
+    "sync.attachmentFailures": ", {count} attachment uploads failed",
     "twoWay.summary": "AI Bridge two-way sync: {uploaded} uploaded, {downloaded} downloaded, {conflicts} conflicts. Older versions are kept in AI Bridge Conflicts.",
   },
   zh: {
@@ -155,6 +156,7 @@ const STRINGS = {
     "sync.attachmentsDetail": "，附件 {count} 个",
     "sync.skippedDetail": "，{count} 个超出大小限制已跳过",
     "sync.failedDetail": "，失败 {count} 个",
+    "sync.attachmentFailures": "，{count} 个附件上传失败",
     "twoWay.summary": "AI Bridge 双向同步：上传 {uploaded} 个，下载 {downloaded} 个，冲突 {conflicts} 个。较早版本已保存在 AI Bridge Conflicts。",
   },
   fr: {
@@ -234,6 +236,7 @@ const STRINGS = {
     "sync.attachmentsDetail": ", {count} pièces jointes",
     "sync.skippedDetail": ", {count} ignorées car trop volumineuses",
     "sync.failedDetail": ", {count} échecs",
+    "sync.attachmentFailures": ", {count} envois de pièces jointes échoués",
     "twoWay.summary": "Synchronisation bidirectionnelle AI Bridge : {uploaded} envoyés, {downloaded} téléchargés, {conflicts} conflits. Les anciennes versions sont dans AI Bridge Conflicts.",
   },
   es: {
@@ -313,6 +316,7 @@ const STRINGS = {
     "sync.attachmentsDetail": ", {count} archivos adjuntos",
     "sync.skippedDetail": ", {count} omitidos por superar el límite",
     "sync.failedDetail": ", {count} errores",
+    "sync.attachmentFailures": ", {count} adjuntos con error de subida",
     "twoWay.summary": "Sincronización bidireccional de AI Bridge: {uploaded} subidos, {downloaded} descargados y {conflicts} conflictos. Las versiones anteriores están en AI Bridge Conflicts.",
   },
   ja: {
@@ -392,6 +396,7 @@ const STRINGS = {
     "sync.attachmentsDetail": "、添付ファイル {count} 件",
     "sync.skippedDetail": "、上限超過のため {count} 件をスキップ",
     "sync.failedDetail": "、{count} 件が失敗",
+    "sync.attachmentFailures": "、添付ファイルのアップロード失敗 {count} 件",
     "twoWay.summary": "AI Bridge 双方向同期：アップロード {uploaded} 件、ダウンロード {downloaded} 件、競合 {conflicts} 件。古い版は AI Bridge Conflicts に保存されています。",
   },
 };

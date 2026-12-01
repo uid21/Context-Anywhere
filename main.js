@@ -103,6 +103,7 @@ var STRINGS = {
     "sync.attachmentsDetail": ", {count} attachments",
     "sync.skippedDetail": ", {count} over-limit attachments skipped",
     "sync.failedDetail": ", {count} failed",
+    "sync.attachmentFailures": ", {count} attachment uploads failed",
     "twoWay.summary": "AI Bridge two-way sync: {uploaded} uploaded, {downloaded} downloaded, {conflicts} conflicts. Older versions are kept in AI Bridge Conflicts."
   },
   zh: {
@@ -182,6 +183,7 @@ var STRINGS = {
     "sync.attachmentsDetail": "\uFF0C\u9644\u4EF6 {count} \u4E2A",
     "sync.skippedDetail": "\uFF0C{count} \u4E2A\u8D85\u51FA\u5927\u5C0F\u9650\u5236\u5DF2\u8DF3\u8FC7",
     "sync.failedDetail": "\uFF0C\u5931\u8D25 {count} \u4E2A",
+    "sync.attachmentFailures": "\uFF0C{count} \u4E2A\u9644\u4EF6\u4E0A\u4F20\u5931\u8D25",
     "twoWay.summary": "AI Bridge \u53CC\u5411\u540C\u6B65\uFF1A\u4E0A\u4F20 {uploaded} \u4E2A\uFF0C\u4E0B\u8F7D {downloaded} \u4E2A\uFF0C\u51B2\u7A81 {conflicts} \u4E2A\u3002\u8F83\u65E9\u7248\u672C\u5DF2\u4FDD\u5B58\u5728 AI Bridge Conflicts\u3002"
   },
   fr: {
@@ -261,6 +263,7 @@ var STRINGS = {
     "sync.attachmentsDetail": ", {count} pi\xE8ces jointes",
     "sync.skippedDetail": ", {count} ignor\xE9es car trop volumineuses",
     "sync.failedDetail": ", {count} \xE9checs",
+    "sync.attachmentFailures": ", {count} envois de pi\xE8ces jointes \xE9chou\xE9s",
     "twoWay.summary": "Synchronisation bidirectionnelle AI Bridge : {uploaded} envoy\xE9s, {downloaded} t\xE9l\xE9charg\xE9s, {conflicts} conflits. Les anciennes versions sont dans AI Bridge Conflicts."
   },
   es: {
@@ -340,6 +343,7 @@ var STRINGS = {
     "sync.attachmentsDetail": ", {count} archivos adjuntos",
     "sync.skippedDetail": ", {count} omitidos por superar el l\xEDmite",
     "sync.failedDetail": ", {count} errores",
+    "sync.attachmentFailures": ", {count} adjuntos con error de subida",
     "twoWay.summary": "Sincronizaci\xF3n bidireccional de AI Bridge: {uploaded} subidos, {downloaded} descargados y {conflicts} conflictos. Las versiones anteriores est\xE1n en AI Bridge Conflicts."
   },
   ja: {
@@ -419,6 +423,7 @@ var STRINGS = {
     "sync.attachmentsDetail": "\u3001\u6DFB\u4ED8\u30D5\u30A1\u30A4\u30EB {count} \u4EF6",
     "sync.skippedDetail": "\u3001\u4E0A\u9650\u8D85\u904E\u306E\u305F\u3081 {count} \u4EF6\u3092\u30B9\u30AD\u30C3\u30D7",
     "sync.failedDetail": "\u3001{count} \u4EF6\u304C\u5931\u6557",
+    "sync.attachmentFailures": "\u3001\u6DFB\u4ED8\u30D5\u30A1\u30A4\u30EB\u306E\u30A2\u30C3\u30D7\u30ED\u30FC\u30C9\u5931\u6557 {count} \u4EF6",
     "twoWay.summary": "AI Bridge \u53CC\u65B9\u5411\u540C\u671F\uFF1A\u30A2\u30C3\u30D7\u30ED\u30FC\u30C9 {uploaded} \u4EF6\u3001\u30C0\u30A6\u30F3\u30ED\u30FC\u30C9 {downloaded} \u4EF6\u3001\u7AF6\u5408 {conflicts} \u4EF6\u3002\u53E4\u3044\u7248\u306F AI Bridge Conflicts \u306B\u4FDD\u5B58\u3055\u308C\u3066\u3044\u307E\u3059\u3002"
   }
 };
@@ -669,6 +674,7 @@ function normalizeSettings(raw = {}) {
     syncAttachments: merged.syncAttachments === true,
     maxAttachmentMiB: clampNumber(merged.maxAttachmentMiB, 1, SERVER_MAX_ATTACHMENT_MIB, 8),
     lastPeriodicSyncAt: Math.max(0, Number(merged.lastPeriodicSyncAt) || 0),
+    retryAttachmentNotes: Array.isArray(raw == null ? void 0 : raw.retryAttachmentNotes) ? raw.retryAttachmentNotes.filter((path) => typeof path === "string") : [],
     bidirectionalEnabled: merged.bidirectionalEnabled === true,
     deviceId: String(merged.deviceId || "").trim(),
     deviceName: String(merged.deviceName || "").trim(),
@@ -996,7 +1002,7 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
     return { uploaded: 1, skipped: 0, remote: responseJson(response) };
   }
   async pushFile(file, baseVersion = 0, includeAttachments = true) {
-    if (!this.shouldMirror(file)) return { uploaded: 0, skipped: 0 };
+    if (!this.shouldMirror(file)) return { uploaded: 0, skipped: 0, attachmentFailures: 0 };
     const existing = this.inFlightNotes.get(file.path);
     if (existing) return existing;
     const job = this.pushFileNow(file, baseVersion, includeAttachments).finally(() => this.inFlightNotes.delete(file.path));
@@ -1006,23 +1012,35 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
   async pushFileNow(file, baseVersion = 0, includeAttachments = true) {
     var _a;
     const content = await this.app.vault.read(file);
+    const attachments = this.settings.syncAttachments ? this.getReferencedAttachments(file) : null;
     const response = await this.api("/note", {
       method: "PUT",
       body: JSON.stringify({
         path: file.path,
         content,
+        attachmentPaths: this.app.metadataCache.getFileCache(file) ? attachments == null ? void 0 : attachments.map((attachment) => attachment.path) : void 0,
         mtime: ((_a = file.stat) == null ? void 0 : _a.mtime) || Date.now(),
         deviceId: this.settings.deviceId,
         baseVersion
       })
     });
     if (response.status < 200 || response.status >= 300) throw new Error(`HTTP ${response.status}`);
-    const totals = { uploaded: 0, skipped: 0 };
+    const totals = { uploaded: 0, skipped: 0, attachmentFailures: 0 };
     if (!this.settings.syncAttachments || !includeAttachments) return { ...totals, remote: responseJson(response) };
-    for (const attachment of this.getReferencedAttachments(file)) {
-      const result = await this.uploadAttachment(file, attachment);
-      totals.uploaded += result.uploaded;
-      totals.skipped += result.skipped;
+    for (const attachment of attachments || []) {
+      try {
+        const result = await this.uploadAttachment(file, attachment);
+        totals.uploaded += result.uploaded;
+        totals.skipped += result.skipped;
+      } catch (error) {
+        totals.attachmentFailures += 1;
+        console.warn("AI Bridge attachment upload failed for", attachment.path, String((error == null ? void 0 : error.message) || error));
+      }
+    }
+    const retry = this.settings.retryAttachmentNotes;
+    if (Boolean(totals.attachmentFailures) !== retry.includes(file.path)) {
+      this.settings.retryAttachmentNotes = totals.attachmentFailures ? [...retry, file.path] : retry.filter((path) => path !== file.path);
+      await this.persistSettings();
     }
     return { ...totals, remote: responseJson(response) };
   }
@@ -1240,7 +1258,18 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
         totals.conflicts += 1;
       }
       if (decision.action === "upload") {
-        const result = await this.uploadAttachment(localItem.sourceNote, localItem.file, Number(((_a = decision.cloud) == null ? void 0 : _a.version) || 0));
+        let result;
+        try {
+          result = await this.uploadAttachment(localItem.sourceNote, localItem.file, Number(((_a = decision.cloud) == null ? void 0 : _a.version) || 0));
+        } catch (error) {
+          console.warn("AI Bridge attachment upload failed for", path, String((error == null ? void 0 : error.message) || error));
+          totals.attachmentFailures += 1;
+          continue;
+        }
+        if (result.skipped) {
+          totals.attachmentsSkipped += result.skipped;
+          continue;
+        }
         states[path] = stateFrom(localItem, result.remote);
         totals.attachmentsUploaded += 1;
       } else if (decision.action === "download") {
@@ -1277,6 +1306,8 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
       uploaded: 0,
       downloaded: 0,
       attachmentsUploaded: 0,
+      attachmentsSkipped: 0,
+      attachmentFailures: 0,
       attachmentsDownloaded: 0,
       remoteDeleted: 0,
       localDeleted: 0,
@@ -1291,15 +1322,16 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
         this.settings.lastBidirectionalSyncAt = Date.now();
         this.settings.lastPeriodicSyncAt = this.settings.lastBidirectionalSyncAt;
         this.settings.lastConflictCount = totals.conflicts;
-        this.settings.lastSyncError = "";
+        const failures = totals.attachmentFailures ? this.t("sync.attachmentFailures", { count: totals.attachmentFailures }) : "";
+        this.settings.lastSyncError = failures.replace(/^[,，、]\s*/, "");
         this.currentSyncItem = "";
         await this.persistSettings();
-        if (showNotice || totals.conflicts > 0) {
+        if (showNotice || totals.conflicts > 0 || totals.attachmentFailures > 0) {
           new import_obsidian.Notice(this.t("twoWay.summary", {
             uploaded: totals.uploaded + totals.attachmentsUploaded,
             downloaded: totals.downloaded + totals.attachmentsDownloaded,
             conflicts: totals.conflicts
-          }), totals.conflicts > 0 ? 12e3 : 6e3);
+          }) + (totals.attachmentsSkipped ? this.t("sync.skippedDetail", { count: totals.attachmentsSkipped }) : "") + failures, totals.conflicts > 0 ? 12e3 : 6e3);
         }
         return totals;
       } catch (error) {
@@ -1318,6 +1350,7 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
     var _a;
     if (!timestamp || (((_a = note.stat) == null ? void 0 : _a.mtime) || 0) > timestamp) return true;
     if (!this.settings.syncAttachments) return false;
+    if (this.settings.retryAttachmentNotes.includes(note.path)) return true;
     return this.getReferencedAttachments(note).some((attachment) => {
       var _a2;
       return (((_a2 = attachment.stat) == null ? void 0 : _a2.mtime) || 0) > timestamp;
@@ -1342,12 +1375,14 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
       let failed = 0;
       let attachments = 0;
       let skipped = 0;
+      let attachmentFailures = 0;
       for (const file of files) {
         try {
           const result = await this.pushFile(file);
           ok += 1;
           attachments += result.uploaded;
           skipped += result.skipped;
+          attachmentFailures += result.attachmentFailures;
         } catch (error) {
           failed += 1;
           console.warn("AI Bridge full sync failed for", file.path, String((error == null ? void 0 : error.message) || error));
@@ -1359,10 +1394,10 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
       }
       if (showNotice) {
         const details = this.settings.syncAttachments ? this.t("sync.attachmentsDetail", { count: attachments }) + (skipped ? this.t("sync.skippedDetail", { count: skipped }) : "") : "";
-        const failures = failed ? this.t("sync.failedDetail", { count: failed }) : "";
+        const failures = (failed ? this.t("sync.failedDetail", { count: failed }) : "") + (attachmentFailures ? this.t("sync.attachmentFailures", { count: attachmentFailures }) : "");
         new import_obsidian.Notice(this.t("sync.summary", { notes: ok, details, failures }));
       }
-      return { ok, failed, attachments, skipped };
+      return { ok, failed, attachments, skipped, attachmentFailures };
     })().finally(() => {
       this.fullSyncPromise = null;
     });

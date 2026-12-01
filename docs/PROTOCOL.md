@@ -20,6 +20,8 @@ Any `2xx` response is treated as successful.
 }
 ```
 
+With attachment sync enabled, clients may include `attachmentPaths`, an array of vault-relative destinations resolved by Obsidian for this note. The Worker uses these paths to distinguish same-name files when listing mirrored attachments. Clients that omit the field still work.
+
 `DELETE /note?path=<vault-relative-path>` removes a note. A `404` response is accepted as already removed.
 
 ## Attachments

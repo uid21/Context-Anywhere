@@ -40,7 +40,7 @@ function resolveReference(reference, notePath) {
   return cleanRelativePath(parts.join("/"));
 }
 
-export function noteReferencesAsset(content, notePath, assetPath) {
+function extractReferences(content) {
   const references = [];
   for (const match of content.matchAll(/!?\[\[([^\]]+)\]\]/g)) references.push(match[1]);
   for (const match of content.matchAll(/!?\[[^\]]*\]\(([^)]+)\)/g)) {
@@ -48,12 +48,31 @@ export function noteReferencesAsset(content, notePath, assetPath) {
     references.push(raw.startsWith("<") ? raw.slice(1, raw.indexOf(">")) : raw.split(/\s+["']/)[0]);
   }
 
-  const target = assetPath.toLowerCase();
-  const targetName = target.slice(target.lastIndexOf("/") + 1);
-  return references.some((reference) => {
-    const resolved = resolveReference(reference, notePath)?.toLowerCase();
-    if (resolved === target) return true;
-    const raw = decodeLink(reference).split("|")[0].split("#")[0].replace(/\\/g, "/").toLowerCase();
-    return !raw.includes("/") && raw === targetName;
-  });
+  return references;
+}
+
+// Resolve each link once against the available mirror paths. A bare name is
+// safe to infer only when it identifies one file or resolves beside the note.
+export function referencedAssetPaths(content, notePath, paths) {
+  const exact = new Map();
+  const basename = new Map();
+  for (const path of paths) {
+    const key = path.toLowerCase();
+    const name = key.slice(key.lastIndexOf("/") + 1);
+    exact.set(key, exact.has(key) ? null : path);
+    basename.set(name, basename.has(name) ? null : path);
+  }
+  const found = new Set();
+  for (const reference of extractReferences(content)) {
+    const resolved = resolveReference(reference, notePath);
+    if (!resolved) continue;
+    const raw = decodeLink(reference).replace(/^<|>$/g, "").split("|")[0].split("#")[0].trim().replaceAll("\\", "/").toLowerCase();
+    const path = exact.get(resolved.toLowerCase()) || (raw.includes("/") ? exact.get(raw) : basename.get(raw));
+    if (path) found.add(path);
+  }
+  return found;
+}
+
+export function noteReferencesAsset(content, notePath, assetPath) {
+  return referencedAssetPaths(content, notePath, [assetPath]).has(assetPath);
 }

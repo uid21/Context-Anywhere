@@ -335,3 +335,40 @@ test('real Worker OAuth and MCP preserve isolation and reject dangerous requests
     assert.equal((await rpc(app, fresh.tokens.access_token, 'tools/list')).response.status, 401);
   });
 });
+
+test('two mirrored notes can list the same asset independently through REST and OAuth MCP', async t => {
+  const app = await mirror(t, 'shared-asset');
+  const { tokens } = await authorize(app);
+  const write = (route, init) => app.request(route, {
+    ...init, headers: { Authorization: 'Bearer ' + writeKey, ...init.headers },
+  });
+  const note = async (path, content, attachmentPaths) => assert.equal((await write('/note', {
+    method: 'PUT', body: JSON.stringify({ path, content, attachmentPaths }),
+  })).status, 200);
+  const image = 'Media/photo.png', other = 'Other/photo.png';
+  const a = 'Notes/a.md', b = 'Notes/b.md', c = 'Other/c.md';
+  const list = async path => {
+    const rest = await write('/assets?note=' + encodeURIComponent(path), {});
+    const mcp = await rpc(app, tokens.access_token, 'tools/call', { name: 'list_note_attachments', arguments: { notePath: path } });
+    const rows = (await rest.json()).attachments;
+    assert.deepEqual(JSON.parse(toolText(mcp)).attachments, rows);
+    return rows.map(row => row.path);
+  };
+  const putImage = async (path, source) => assert.equal((await write('/asset?' + new URLSearchParams({ path, note: source }), {
+    method: 'PUT', headers: { 'Content-Type': 'image/png' }, body: new Uint8Array([1, 2, 3]),
+  })).status, 200);
+  await note(a, '![[../Media/photo.png]]');
+  await note(b, '![[photo.png]]', [image]);
+  await putImage(image, a);
+  await note(c, '![[photo.png]]', [other]);
+  await putImage(other, c);
+  assert.deepEqual(await list(a), [image]);
+  assert.deepEqual(await list(b), [image]);
+  assert.deepEqual(await list(c), [other]);
+  await note(a, 'reference removed');
+  assert.deepEqual(await list(a), []);
+  assert.deepEqual(await list(b), [image]);
+  assert.equal((await write('/note?path=' + encodeURIComponent(b), { method: 'DELETE' })).status, 200);
+  assert.deepEqual(await list(b), []);
+  assert.deepEqual(await list(c), [other]);
+});

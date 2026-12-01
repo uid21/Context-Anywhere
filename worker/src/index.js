@@ -4,7 +4,7 @@ import {
 } from "@modelcontextprotocol/server";
 import { OAuthProvider } from "@cloudflare/workers-oauth-provider";
 import { z } from "zod";
-import { noteReferencesAsset } from "./references.js";
+import { noteReferencesAsset, referencedAssetPaths } from "./references.js";
 import { readKeys, refreshReadKeys, syncReadKeys } from "./read-keys.js";
 import { authorizationRedirect, escapeHtml, html, OAUTH_REFRESH_TOKEN_TTL } from "./oauth-response.js";
 
@@ -317,9 +317,18 @@ function pdfOptedIn(content) {
 }
 
 async function listNoteAttachments(env, notePath) {
+  const note = await getNote(env, notePath);
+  if (!note) return [];
   const objects = await listAll(env, ASSET_PREFIX);
+  const paths = objects.map(object => object.key.slice(ASSET_PREFIX.length));
+  // Old clients submit Markdown alone. New clients also send Obsidian's
+  // exact destinations, so ambiguous basenames resolve as they do locally.
+  const index = await env.AI_MIRROR.get(`references/${notePath}`);
+  const candidates = index?.customMetadata?.noteHash === note.hash ? await index.json() : paths;
+  const referenced = referencedAssetPaths(note.content, notePath, candidates);
+  const allowPdf = pdfOptedIn(note.content);
   return objects
-    .filter((object) => object.customMetadata?.sourceNote === notePath)
+    .filter((object, index) => referenced.has(paths[index]) && (allowPdf || !paths[index].toLowerCase().endsWith(".pdf")))
     .map((object) => ({
       path: object.key.slice(ASSET_PREFIX.length),
       contentType: object.customMetadata?.contentType || "application/octet-stream",
@@ -488,6 +497,18 @@ async function handleRest(request, env, url, auth) {
       return conflictResponse({ path, version: currentVersion, mtime: currentMtime }, "remote is newer");
     }
     const hash = await sha256Hex(body.content);
+    if (body.attachmentPaths !== undefined) {
+      if (!Array.isArray(body.attachmentPaths) || !body.attachmentPaths.every(path => typeof path === "string" && attachmentPolicy(path)?.path === path)) {
+        return json({ error: "invalid attachment paths" }, 400);
+      }
+      const paths = JSON.stringify([...new Set(body.attachmentPaths)].sort());
+      const indexKey = `references/${path}`;
+      const pathsHash = await sha256Hex(paths);
+      const previous = await env.AI_MIRROR.head(indexKey);
+      if (previous?.customMetadata?.noteHash !== hash || previous.customMetadata.pathsHash !== pathsHash) {
+        await env.AI_MIRROR.put(indexKey, paths, { customMetadata: { noteHash: hash, pathsHash } });
+      }
+    }
     if (existing?.customMetadata?.hash === hash) {
       return json({ ok: true, unchanged: true, path, mtime: metadataNumber(existing, "mtime"), version: metadataNumber(existing, "version", 1), hash });
     }
@@ -530,7 +551,7 @@ async function handleRest(request, env, url, auth) {
         deviceId: sync.deviceId,
       },
     });
-    await env.AI_MIRROR.delete(key);
+    await env.AI_MIRROR.delete([`references/${path}`, key]);
     return json({ ok: true, path, deleted: true, mtime: sync.mtime, version, deviceId: sync.deviceId });
   }
 

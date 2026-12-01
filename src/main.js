@@ -84,6 +84,7 @@ function normalizeSettings(raw = {}) {
     syncAttachments: merged.syncAttachments === true,
     maxAttachmentMiB: clampNumber(merged.maxAttachmentMiB, 1, SERVER_MAX_ATTACHMENT_MIB, 8),
     lastPeriodicSyncAt: Math.max(0, Number(merged.lastPeriodicSyncAt) || 0),
+    retryAttachmentNotes: Array.isArray(raw?.retryAttachmentNotes) ? raw.retryAttachmentNotes.filter(path => typeof path === "string") : [],
     bidirectionalEnabled: merged.bidirectionalEnabled === true,
     deviceId: String(merged.deviceId || "").trim(),
     deviceName: String(merged.deviceName || "").trim(),
@@ -440,7 +441,7 @@ class AIBridgePlugin extends Plugin {
   }
 
   async pushFile(file, baseVersion = 0, includeAttachments = true) {
-    if (!this.shouldMirror(file)) return { uploaded: 0, skipped: 0 };
+    if (!this.shouldMirror(file)) return { uploaded: 0, skipped: 0, attachmentFailures: 0 };
     const existing = this.inFlightNotes.get(file.path);
     if (existing) return existing;
     const job = this.pushFileNow(file, baseVersion, includeAttachments).finally(() => this.inFlightNotes.delete(file.path));
@@ -450,11 +451,13 @@ class AIBridgePlugin extends Plugin {
 
   async pushFileNow(file, baseVersion = 0, includeAttachments = true) {
     const content = await this.app.vault.read(file);
+    const attachments = this.settings.syncAttachments ? this.getReferencedAttachments(file) : null;
     const response = await this.api("/note", {
       method: "PUT",
       body: JSON.stringify({
         path: file.path,
         content,
+        attachmentPaths: this.app.metadataCache.getFileCache(file) ? attachments?.map(attachment => attachment.path) : undefined,
         mtime: file.stat?.mtime || Date.now(),
         deviceId: this.settings.deviceId,
         baseVersion,
@@ -462,12 +465,22 @@ class AIBridgePlugin extends Plugin {
     });
     if (response.status < 200 || response.status >= 300) throw new Error(`HTTP ${response.status}`);
 
-    const totals = { uploaded: 0, skipped: 0 };
+    const totals = { uploaded: 0, skipped: 0, attachmentFailures: 0 };
     if (!this.settings.syncAttachments || !includeAttachments) return { ...totals, remote: responseJson(response) };
-    for (const attachment of this.getReferencedAttachments(file)) {
-      const result = await this.uploadAttachment(file, attachment);
-      totals.uploaded += result.uploaded;
-      totals.skipped += result.skipped;
+    for (const attachment of attachments || []) {
+      try {
+        const result = await this.uploadAttachment(file, attachment);
+        totals.uploaded += result.uploaded;
+        totals.skipped += result.skipped;
+      } catch (error) {
+        totals.attachmentFailures += 1;
+        console.warn("AI Bridge attachment upload failed for", attachment.path, String(error?.message || error));
+      }
+    }
+    const retry = this.settings.retryAttachmentNotes;
+    if (Boolean(totals.attachmentFailures) !== retry.includes(file.path)) {
+      this.settings.retryAttachmentNotes = totals.attachmentFailures ? [...retry, file.path] : retry.filter(path => path !== file.path);
+      await this.persistSettings();
     }
     return { ...totals, remote: responseJson(response) };
   }
@@ -700,7 +713,18 @@ class AIBridgePlugin extends Plugin {
       }
 
       if (decision.action === "upload") {
-        const result = await this.uploadAttachment(localItem.sourceNote, localItem.file, Number(decision.cloud?.version || 0));
+        let result;
+        try {
+          result = await this.uploadAttachment(localItem.sourceNote, localItem.file, Number(decision.cloud?.version || 0));
+        } catch (error) {
+          console.warn("AI Bridge attachment upload failed for", path, String(error?.message || error));
+          totals.attachmentFailures += 1;
+          continue;
+        }
+        if (result.skipped) {
+          totals.attachmentsSkipped += result.skipped;
+          continue;
+        }
         states[path] = stateFrom(localItem, result.remote);
         totals.attachmentsUploaded += 1;
       } else if (decision.action === "download") {
@@ -738,6 +762,8 @@ class AIBridgePlugin extends Plugin {
       uploaded: 0,
       downloaded: 0,
       attachmentsUploaded: 0,
+      attachmentsSkipped: 0,
+      attachmentFailures: 0,
       attachmentsDownloaded: 0,
       remoteDeleted: 0,
       localDeleted: 0,
@@ -752,15 +778,16 @@ class AIBridgePlugin extends Plugin {
         this.settings.lastBidirectionalSyncAt = Date.now();
         this.settings.lastPeriodicSyncAt = this.settings.lastBidirectionalSyncAt;
         this.settings.lastConflictCount = totals.conflicts;
-        this.settings.lastSyncError = "";
+        const failures = totals.attachmentFailures ? this.t("sync.attachmentFailures", { count: totals.attachmentFailures }) : "";
+        this.settings.lastSyncError = failures.replace(/^[,，、]\s*/, "");
         this.currentSyncItem = "";
         await this.persistSettings();
-        if (showNotice || totals.conflicts > 0) {
+        if (showNotice || totals.conflicts > 0 || totals.attachmentFailures > 0) {
           new Notice(this.t("twoWay.summary", {
             uploaded: totals.uploaded + totals.attachmentsUploaded,
             downloaded: totals.downloaded + totals.attachmentsDownloaded,
             conflicts: totals.conflicts,
-          }), totals.conflicts > 0 ? 12000 : 6000);
+          }) + (totals.attachmentsSkipped ? this.t("sync.skippedDetail", { count: totals.attachmentsSkipped }) : "") + failures, totals.conflicts > 0 ? 12000 : 6000);
         }
         return totals;
       } catch (error) {
@@ -777,6 +804,7 @@ class AIBridgePlugin extends Plugin {
   noteChangedSince(note, timestamp) {
     if (!timestamp || (note.stat?.mtime || 0) > timestamp) return true;
     if (!this.settings.syncAttachments) return false;
+    if (this.settings.retryAttachmentNotes.includes(note.path)) return true;
     return this.getReferencedAttachments(note).some((attachment) => (attachment.stat?.mtime || 0) > timestamp);
   }
 
@@ -799,12 +827,14 @@ class AIBridgePlugin extends Plugin {
       let failed = 0;
       let attachments = 0;
       let skipped = 0;
+      let attachmentFailures = 0;
       for (const file of files) {
         try {
           const result = await this.pushFile(file);
           ok += 1;
           attachments += result.uploaded;
           skipped += result.skipped;
+          attachmentFailures += result.attachmentFailures;
         } catch (error) {
           failed += 1;
           console.warn("AI Bridge full sync failed for", file.path, String(error?.message || error));
@@ -819,10 +849,11 @@ class AIBridgePlugin extends Plugin {
           ? this.t("sync.attachmentsDetail", { count: attachments })
             + (skipped ? this.t("sync.skippedDetail", { count: skipped }) : "")
           : "";
-        const failures = failed ? this.t("sync.failedDetail", { count: failed }) : "";
+        const failures = (failed ? this.t("sync.failedDetail", { count: failed }) : "")
+          + (attachmentFailures ? this.t("sync.attachmentFailures", { count: attachmentFailures }) : "");
         new Notice(this.t("sync.summary", { notes: ok, details, failures }));
       }
-      return { ok, failed, attachments, skipped };
+      return { ok, failed, attachments, skipped, attachmentFailures };
     })().finally(() => { this.fullSyncPromise = null; });
     return this.fullSyncPromise;
   }
