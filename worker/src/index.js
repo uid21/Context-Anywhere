@@ -5,7 +5,7 @@ import {
 import { OAuthProvider } from "@cloudflare/workers-oauth-provider";
 import { boundRegistrationBody, REGISTRATION_PATH } from "./oauth-registration.js";
 import { z } from "zod";
-import { noteReferencesAsset, referencedAssetPaths } from "./references.js";
+import { referencedAssetPaths } from "./references.js";
 import {
   backfillIndex, beginNoteMutation, finishNoteMutation, indexedRecent, indexedSearch, indexReady, repairPendingNote, searchObject,
 } from "./mirror-index.js";
@@ -232,13 +232,14 @@ async function listAll(env, prefix) {
   return objects;
 }
 
-async function getNote(env, path) {
+async function getNote(env, path, withRelations = false) {
   const obj = await env.AI_MIRROR.get(noteKey(path));
   if (!obj) return null;
   const content = await obj.text();
   return {
     path,
     content,
+    ...(withRelations ? { relation: obj.customMetadata?.relation, pathsHash: obj.customMetadata?.pathsHash } : {}),
     mtime: Number(obj.customMetadata?.mtime || 0),
     version: Number(obj.customMetadata?.version || 1),
     hash: obj.customMetadata?.hash || await sha256Hex(content),
@@ -315,25 +316,69 @@ function pdfOptedIn(content) {
   return /^ai-attachments:\s*(true|yes|on)\s*$/im.test(frontmatter);
 }
 
+function validAttachmentPaths(paths) {
+  return Array.isArray(paths) && paths.every(path => typeof path === "string" && attachmentPolicy(path)?.path === path);
+}
+
+function relationKey(path, id) {
+  return `references-v2/${id}/${path}`;
+}
+
+function publishedRelationKey(path, relation) {
+  return relation && relation !== "legacy" ? relationKey(path, relation) : null;
+}
+
+async function exactAttachmentPaths(env, note) {
+  if (note.relation === "legacy") return null;
+  const published = publishedRelationKey(note.path, note.relation);
+  const index = await env.AI_MIRROR.get(published || `references/${note.path}`);
+  if (!index || index.customMetadata?.noteHash !== note.hash) {
+    if (index) await index.body.cancel();
+    if (published) throw new Error("Published attachment index unavailable. Retry the request.");
+    return null;
+  }
+  const data = await index.text();
+  const digest = await sha256Hex(data);
+  if (digest !== index.customMetadata?.pathsHash || (published && digest !== note.pathsHash)) {
+    throw new Error("Attachment index checksum mismatch. Retry the request.");
+  }
+  const paths = JSON.parse(data);
+  if (!validAttachmentPaths(paths)) throw new Error("Invalid stored attachment paths. Retry the request.");
+  return paths;
+}
+
+// Legacy uploads include the proposed destination so a first upload can resolve.
+// Include existing candidates as well: the list and write routes must agree on
+// ambiguous basenames even when another folder already contains a matching file.
+async function attachmentRelation(env, note, proposedPath) {
+  const exact = await exactAttachmentPaths(env, note);
+  if (exact !== null) return { paths: new Set(exact) };
+  if (!note.content.includes("[[") && !note.content.includes("](")) return { paths: new Set() };
+  const objects = await listAll(env, ASSET_PREFIX);
+  const candidates = new Set(objects.map(obj => obj.key.slice(ASSET_PREFIX.length)));
+  if (proposedPath) candidates.add(proposedPath);
+  return { paths: referencedAssetPaths(note.content, note.path, candidates), objects };
+}
+
 async function listNoteAttachments(env, notePath) {
-  const note = await getNote(env, notePath);
+  const note = await getNote(env, notePath, true);
   if (!note) return [];
-  if (!note.content.includes("[[") && !note.content.includes("](")) return [];
-  // Old clients submit Markdown alone. New clients also send Obsidian's
-  // exact destinations, so ambiguous basenames resolve as they do locally.
-  const exact = await exactAttachmentPaths(env, notePath, note.hash);
-  const legacyObjects = exact === null ? await listAll(env, ASSET_PREFIX) : [];
-  const candidates = exact ?? legacyObjects.map(object => object.key.slice(ASSET_PREFIX.length));
+  const relation = await attachmentRelation(env, note);
   const allowPdf = pdfOptedIn(note.content);
-  const referenced = [...referencedAssetPaths(note.content, notePath, candidates)]
-    .filter(path => allowPdf || !path.toLowerCase().endsWith(".pdf"));
+  const allowed = path => {
+    const policy = attachmentPolicy(path);
+    return policy?.path === path && (policy.mode !== "pdf" || allowPdf);
+  };
   const objects = [];
-  if (exact === null) {
-    const selected = new Set(referenced);
-    objects.push(...legacyObjects.filter(object => selected.has(object.key.slice(ASSET_PREFIX.length))));
+  if (relation.objects) {
+    for (const object of relation.objects) {
+      const path = object.key.slice(ASSET_PREFIX.length);
+      if (relation.paths.has(path) && allowed(path)) objects.push(object);
+    }
   } else {
-    for (let offset = 0; offset < referenced.length; offset += 16) {
-      const page = await Promise.all(referenced.slice(offset, offset + 16).map(path => env.AI_MIRROR.head(assetKey(path))));
+    const paths = [...relation.paths].filter(allowed);
+    for (let offset = 0; offset < paths.length; offset += 16) {
+      const page = await Promise.all(paths.slice(offset, offset + 16).map(path => env.AI_MIRROR.head(assetKey(path))));
       objects.push(...page.filter(Boolean));
     }
   }
@@ -345,16 +390,6 @@ async function listNoteAttachments(env, notePath) {
       mtime: Number(object.customMetadata?.mtime || 0),
     }))
     .sort((a, b) => a.path.localeCompare(b.path));
-}
-
-async function exactAttachmentPaths(env, notePath, noteHash) {
-  const index = await env.AI_MIRROR.get(`references/${notePath}`);
-  if (!index) return null;
-  if (index.customMetadata?.noteHash !== noteHash) {
-    await index.body.cancel();
-    return null;
-  }
-  return index.json();
 }
 
 function arrayBufferToBase64(buffer) {
@@ -530,35 +565,69 @@ async function handleRest(request, env, url, auth) {
       return conflictResponse({ path, version: currentVersion, mtime: currentMtime }, "remote is newer");
     }
     const hash = await sha256Hex(body.content);
+    const sameBody = existing?.customMetadata?.hash === hash;
+    const previousRelation = existing?.customMetadata?.relation;
+    let relation = sameBody ? previousRelation : "legacy";
+    let pathsHash = sameBody ? existing.customMetadata.pathsHash : undefined;
     if (body.attachmentPaths !== undefined) {
-      if (!Array.isArray(body.attachmentPaths) || !body.attachmentPaths.every(path => typeof path === "string" && attachmentPolicy(path)?.path === path)) {
-        return json({ error: "invalid attachment paths" }, 400);
-      }
+      if (!validAttachmentPaths(body.attachmentPaths)) return json({ error: "invalid attachment paths" }, 400);
       const paths = JSON.stringify([...new Set(body.attachmentPaths)].sort());
-      const indexKey = `references/${path}`;
-      const pathsHash = await sha256Hex(paths);
-      const previous = await env.AI_MIRROR.head(indexKey);
-      if (previous?.customMetadata?.noteHash !== hash || previous.customMetadata.pathsHash !== pathsHash) {
-        await env.AI_MIRROR.put(indexKey, paths, { customMetadata: { noteHash: hash, pathsHash } });
+      const digest = await sha256Hex(paths);
+      if (!sameBody || !publishedRelationKey(path, relation) || digest !== pathsHash) {
+        // Each publication owns a fresh object. An overlapping writer can retire
+        // only the old object it observed, never a later A -> B -> A publication.
+        relation = crypto.randomUUID();
+        pathsHash = digest;
+        await env.AI_MIRROR.put(relationKey(path, relation), paths, { customMetadata: { noteHash: hash, pathsHash } });
+      } else {
+        // Repair a missing/damaged publication on an explicit client retry.
+        const key = relationKey(path, relation);
+        const stored = await env.AI_MIRROR.get(key);
+        if (!stored || stored.customMetadata?.noteHash !== hash || stored.customMetadata?.pathsHash !== digest ||
+            await stored.text() !== paths) {
+          await env.AI_MIRROR.put(key, paths, { customMetadata: { noteHash: hash, pathsHash } });
+        }
       }
     }
-    if (existing?.customMetadata?.hash === hash) {
+    const retired = publishedRelationKey(path, previousRelation);
+    if (sameBody) {
+      if (relation !== previousRelation) {
+        const written = await env.AI_MIRROR.put(key, body.content, {
+          onlyIf: { etagMatches: existing.etag }, httpMetadata: existing.httpMetadata,
+          customMetadata: { ...existing.customMetadata, relation, pathsHash },
+        });
+        if (!written) {
+          await env.AI_MIRROR.delete(relationKey(path, relation));
+          return conflictResponse({ path, version: currentVersion, mtime: currentMtime });
+        }
+        if (retired) await env.AI_MIRROR.delete(retired);
+      }
       await repairPendingNote(env, path);
       return json({ ok: true, unchanged: true, path, mtime: metadataNumber(existing, "mtime"), version: metadataNumber(existing, "version", 1), hash });
     }
     const version = currentVersion + 1;
     const indexTicket = await beginNoteMutation(env, path, existing, tombstone);
     const manifestTicket = await beginManifestWrite(env);
-    await env.AI_MIRROR.put(noteKey(path), body.content, {
+    const written = await env.AI_MIRROR.put(key, body.content, {
+      onlyIf: existing ? { etagMatches: existing.etag } : new Headers({ "If-None-Match": "*" }),
       httpMetadata: { contentType: "text/markdown; charset=utf-8" },
       customMetadata: {
         mtime: String(sync.mtime),
         version: String(version),
         hash,
         deviceId: sync.deviceId,
+        relation,
+        ...(pathsHash ? { pathsHash } : {}),
         ...(indexTicket ? { indexTicket } : {}),
       },
     });
+    if (!written) {
+      if (relation !== "legacy") await env.AI_MIRROR.delete(relationKey(path, relation));
+      await finishManifestWrite(env, manifestTicket, false);
+      await finishNoteMutation(env, path, indexTicket);
+      return conflictResponse({ path, version: currentVersion, mtime: currentMtime });
+    }
+    if (retired) await env.AI_MIRROR.delete(retired);
     await env.AI_MIRROR.delete(tombstoneKey);
     await finishManifestWrite(env, manifestTicket);
     await finishNoteMutation(env, path, indexTicket);
@@ -593,7 +662,8 @@ async function handleRest(request, env, url, auth) {
         ...(indexTicket ? { indexTicket } : {}),
       },
     });
-    await env.AI_MIRROR.delete([`references/${path}`, key]);
+    const retired = publishedRelationKey(path, existing?.customMetadata?.relation);
+    await env.AI_MIRROR.delete([`references/${path}`, key, ...(retired ? [retired] : [])]);
     await finishManifestWrite(env, manifestTicket);
     await finishNoteMutation(env, path, indexTicket);
     return json({ ok: true, path, deleted: true, mtime: sync.mtime, version, deviceId: sync.deviceId });
@@ -602,7 +672,11 @@ async function handleRest(request, env, url, auth) {
   if (request.method === "GET" && url.pathname === "/assets") {
     const notePath = cleanNotePath(url.searchParams.get("note"));
     if (!notePath) return json({ error: "invalid note" }, 400);
-    return json({ notePath, attachments: await listNoteAttachments(env, notePath) });
+    try {
+      return json({ notePath, attachments: await listNoteAttachments(env, notePath) });
+    } catch {
+      return json({ error: "attachment index unavailable; retry" }, 503);
+    }
   }
 
   if (request.method === "GET" && url.pathname === "/asset") {
@@ -632,10 +706,15 @@ async function handleRest(request, env, url, auth) {
     const length = Number(request.headers.get("content-length") || 0);
     if (length > policy.maxBytes) return json({ error: "attachment too large" }, 413);
 
-    const note = await getNote(env, sourceNote);
+    const note = await getNote(env, sourceNote, true);
     if (!note) return json({ error: "source note must be mirrored first" }, 409);
-    const exactPaths = await exactAttachmentPaths(env, sourceNote, note.hash);
-    if ((exactPaths && !exactPaths.includes(policy.path)) || !noteReferencesAsset(note.content, sourceNote, policy.path)) {
+    let relation;
+    try {
+      relation = await attachmentRelation(env, note, policy.path);
+    } catch {
+      return json({ error: "attachment index unavailable; retry" }, 503);
+    }
+    if (!relation.paths.has(policy.path)) {
       return json({ error: "source note does not reference this attachment" }, 409);
     }
     if (policy.mode === "pdf" && !pdfOptedIn(note.content)) {

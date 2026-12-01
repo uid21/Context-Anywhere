@@ -55,7 +55,9 @@ Before a note mutation, D1 records the path as pending. The R2 note or deletion 
 }
 ```
 
-With attachment sync enabled, clients may include `attachmentPaths`, an array of vault-relative destinations resolved by Obsidian for this note. The Worker uses these paths to distinguish same-name files when listing mirrored attachments. Clients that omit the field still work.
+With attachment sync enabled, a note writer can submit `attachmentPaths`, the exact vault-relative paths resolved by its source application. A matching list is authoritative for this note's attachment listing, binary uploads and hash checks. An empty array explicitly declares no attachments. An omitted field preserves the current relation for unchanged content. Changed content with no list uses legacy Markdown resolution. Legacy matching considers existing attachments and, for a write, the proposed destination. Ambiguous unqualified filenames are not sufficient to select a destination.
+
+The service publishes a complete relation with the note. A successful relation-only update preserves the note's content version and modification time. Previously stored hash-matching relation indexes remain readable. A missing or damaged explicitly published index produces a retryable error; resubmitting the note with its paths repairs it. Access credentials, paths, MIME types, sizes and PDF frontmatter permission are checked separately. Removing a note or one of its references does not delete the shared attachment. An authorized direct read by path remains possible until the asset is explicitly deleted.
 
 `DELETE /note?path=<vault-relative-path>` removes a note. A `404` response is accepted as already removed.
 

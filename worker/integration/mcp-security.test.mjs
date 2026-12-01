@@ -200,7 +200,8 @@ test('dataset REST isolates shared and separate R2 buckets from default OAuth an
   assert.equal((await manifest(work, lastTag)).status, 200);
   const shared = await app.mf.getR2Bucket('AI_MIRROR');
   assert.equal(await shared.head('datasets/work/references/same.md'), null);
-  assert.ok(await shared.head('references/same.md'));
+  assert.equal((await shared.list({prefix:'datasets/work/references-v2/'})).objects.length, 0);
+  assert.equal((await shared.list({prefix:'references-v2/'})).objects.length, 1);
   assert.equal((await call('/datasets/archive/note?path=same.md', sources[2].read)).status, 200);
   await app.setBindings({ ...settings, DATASET_WORK_WRITE_TOKEN: readKey });
   assert.equal((await call('/health', readKey)).status, 401);

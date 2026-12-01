@@ -71,6 +71,70 @@ test("attachment writes and checks share authorization, reference, version and t
   assert.equal(await bucket.head("assets/" + path), null);
   assert.equal((await upload("PUT", { mtime: "350" }).then(r => r.json())).version, 4);
 
+  await t.test("an exact relation governs listing, upload and hash probes independently of Markdown", async () => {
+    const note = "relations.md", asset = "folder/declared.png", other = "other/declared.png";
+    const content = "Native resolved target (no legacy Markdown link).";
+    const list = async () => {
+      const response = await fetch(new URL("/assets?note=" + note, origin), { headers: token });
+      assert.equal(response.status, 200);
+      return (await response.json()).attachments.map(a => a.path);
+    };
+    const write = async (method, target = asset) => (await upload(method, { note, asset: target })).status;
+    const save = async (body, paths) => {
+      const response = await putNote(note, body, paths);
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+
+    const first = await save(content, [asset, asset]);
+    assert.equal(await write("POST"), 412);
+    assert.equal(await write("PUT"), 200);
+    assert.equal(await write("POST"), 200);
+    assert.deepEqual(await list(), [asset]);
+    for (const method of ["PUT", "POST"]) assert.equal(await write(method, other), 409);
+    await save(content);
+    assert.deepEqual(await list(), [asset]);
+    assert.equal((await save(content, [other])).version, first.version);
+    assert.equal(await write("PUT", other), 200);
+    assert.deepEqual(await list(), [other]);
+    assert.equal(await write("POST"), 409);
+    const link = "![[folder/declared.png]]";
+    await save(link, []);
+    await save(link);
+    assert.deepEqual(await list(), []);
+    for (const method of ["PUT", "POST"]) assert.equal(await write(method), 409);
+    assert.equal((await putNote(note, link, ["../bad.png"])).status, 400);
+    assert.deepEqual(await list(), []);
+    const published = await bucket.head("notes/" + note);
+    const key = "references-v2/" + published.customMetadata.relation + "/" + note;
+    await bucket.delete(key);
+    for (const method of ["PUT", "POST"]) assert.equal(await write(method), 503);
+    assert.equal((await fetch(new URL("/assets?note=" + note, origin), { headers: token })).status, 503);
+    await save(link, []); // A retry repairs the publication even though both digests are unchanged.
+    assert.deepEqual(await list(), []);
+
+    await save("different body");
+    await save(link); // Return to an old body without resurrecting its authoritative empty index.
+    assert.deepEqual(await list(), [asset]);
+    assert.equal(await write("POST"), 200);
+    await save("![[declared.png]]");
+    assert.deepEqual(await list(), []);
+    for (const method of ["PUT", "POST"]) assert.equal(await write(method), 409);
+
+    // Records written before the publication metadata existed.
+    const oldHash = createHash("sha256").update(link).digest("hex");
+    const paths = JSON.stringify([other]);
+    await bucket.put("notes/" + note, link, { customMetadata: { hash: oldHash } });
+    const old = bodyHash => bucket.put("references/" + note, paths, { customMetadata: {
+      noteHash: bodyHash, pathsHash: createHash("sha256").update(paths).digest("hex"),
+    } });
+    await old(oldHash);
+    assert.deepEqual(await list(), [other]);
+    await old("0".repeat(64));
+    assert.deepEqual(await list(), [asset]);
+    assert.equal(await write("POST", other), 409);
+  });
+
   await t.test("two devices creating the same image share one generation", async () => {
     const target = "race.png";
     await putNote("race.md", "![[race.png]]", [target]);

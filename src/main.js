@@ -86,6 +86,7 @@ function normalizeSettings(raw = {}) {
     lastPeriodicSyncAt: Math.max(0, Number(merged.lastPeriodicSyncAt) || 0),
     retryAttachmentNotes: Array.isArray(raw?.retryAttachmentNotes) ? raw.retryAttachmentNotes.filter(path => typeof path === "string") : [],
     oneWayAssetHashes: recordObject(raw?.oneWayAssetHashes),
+    attachmentRelations: recordObject(raw?.attachmentRelations),
     bidirectionalEnabled: merged.bidirectionalEnabled === true,
     deviceId: String(merged.deviceId || "").trim(),
     deviceName: String(merged.deviceName || "").trim(),
@@ -211,6 +212,7 @@ class AIBridgePlugin extends Plugin {
     this.locale = detectLocale(getLanguage);
     this.t = createTranslator(this.locale);
     this.timers = new Map();
+    this.pendingMetadata = new Set();
     this.inFlightNotes = new Map();
     this.inFlightAssets = new Map();
     this.fullSyncPromise = null;
@@ -232,8 +234,23 @@ class AIBridgePlugin extends Plugin {
     });
     this.addSettingTab(new AIBridgeSettingTab(this.app, this));
 
-    this.registerEvent(this.app.vault.on("create", (file) => this.handleVaultChange(file)));
-    this.registerEvent(this.app.vault.on("modify", (file) => this.handleVaultChange(file)));
+    const noteChanged = file => {
+      if (this.shouldMirror(file)) this.pendingMetadata.add(file.path);
+      this.handleVaultChange(file);
+    };
+    this.registerEvent(this.app.vault.on("create", noteChanged));
+    this.registerEvent(this.app.vault.on("modify", noteChanged));
+    this.registerEvent(this.app.metadataCache.on("changed", file => {
+      this.pendingMetadata.delete(file.path);
+    }));
+    this.registerEvent(this.app.metadataCache.on("resolve", file => {
+      if (!this.settings.syncAttachments || !this.shouldMirror(file) || !this.ready()) return;
+      const known = this.settings.attachmentRelations[file.path];
+      const paths = this.resolvedAttachmentPaths(file);
+      if (paths === undefined || JSON.stringify(paths) === known) return;
+      if (this.settings.bidirectionalEnabled) this.queueBidirectionalSync();
+      else if (this.settings.syncOnChange) this.queueNote(file);
+    }));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
       if (this.applyingRemote) return;
       if (this.settings.bidirectionalEnabled) {
@@ -434,6 +451,12 @@ class AIBridgePlugin extends Plugin {
     return Array.from(found.values());
   }
 
+  resolvedAttachmentPaths(file, attachments) {
+    if (!this.settings.syncAttachments || this.pendingMetadata?.has(file.path) ||
+        !this.app.metadataCache.getFileCache(file)) return undefined;
+    return (attachments ?? this.getReferencedAttachments(file)).map(target => target.path).sort();
+  }
+
   async uploadAttachment(note, attachment, baseVersion = 0, options = {}) {
     const path = attachment.path;
     const source = note.path;
@@ -500,12 +523,13 @@ class AIBridgePlugin extends Plugin {
     const mtime = file.stat?.mtime || Date.now();
     const content = await this.app.vault.read(file);
     const attachments = this.settings.syncAttachments ? this.getReferencedAttachments(file) : null;
+    const attachmentPaths = this.resolvedAttachmentPaths(file, attachments);
     const response = await this.api("/note", {
       method: "PUT",
       body: JSON.stringify({
         path,
         content,
-        attachmentPaths: this.app.metadataCache.getFileCache(file) ? attachments?.map(attachment => attachment.path) : undefined,
+        attachmentPaths,
         mtime,
         deviceId: this.settings.deviceId,
         baseVersion,
@@ -514,7 +538,17 @@ class AIBridgePlugin extends Plugin {
     if (response.status < 200 || response.status >= 300) throw new Error(`HTTP ${response.status}`);
 
     const totals = { uploaded: 0, skipped: 0, attachmentFailures: 0 };
-    if (!this.settings.syncAttachments || !includeAttachments) return { ...totals, remote: responseJson(response) };
+    if (!this.settings.syncAttachments) return { ...totals, remote: responseJson(response) };
+    const relations = this.settings.attachmentRelations ??= {};
+    // null is a pending publication. A missing entry on a receiving device
+    // instead establishes its first local baseline after the initial download.
+    const signature = attachmentPaths === undefined ? null : JSON.stringify(attachmentPaths);
+    const relationChanged = relations[path] !== signature;
+    relations[path] = signature;
+    if (!includeAttachments || attachmentPaths === undefined) {
+      if (relationChanged) await this.persistSettings();
+      return { ...totals, remote: responseJson(response) };
+    }
     let receiptChanged = false;
     for (const attachment of attachments || []) {
       try {
@@ -532,7 +566,7 @@ class AIBridgePlugin extends Plugin {
     if (retryChanged) {
       this.settings.retryAttachmentNotes = totals.attachmentFailures ? [...retry, path] : retry.filter(item => item !== path);
     }
-    if (receiptChanged || retryChanged) await this.persistSettings();
+    if (relationChanged || receiptChanged || retryChanged) await this.persistSettings();
     return { ...totals, remote: responseJson(response) };
   }
 
@@ -547,6 +581,10 @@ class AIBridgePlugin extends Plugin {
     const response = await this.api(`/note?${params.toString()}`, { method: "DELETE" });
     if (response.status !== 404 && (response.status < 200 || response.status >= 300)) {
       throw new Error(`HTTP ${response.status}`);
+    }
+    if (Object.hasOwn(this.settings.attachmentRelations ?? {}, path)) {
+      delete this.settings.attachmentRelations[path];
+      await this.persistSettings();
     }
     return responseJson(response);
   }
@@ -701,6 +739,7 @@ class AIBridgePlugin extends Plugin {
       } else if (decision.action === "download") {
         const note = remoteContent || await this.readRemoteNote(path);
         const written = await this.writeRemoteNote(path, note.content);
+        delete this.settings.attachmentRelations[path];
         states[path] = stateFrom(written, { ...remoteItem, hash: note.hash || remoteItem.hash });
         totals.downloaded += 1;
       } else if (decision.action === "deleteRemote") {
@@ -711,8 +750,20 @@ class AIBridgePlugin extends Plugin {
       } else if (decision.action === "deleteLocal") {
         if (localItem) await this.deleteLocalFile(localItem.file);
         states[path] = stateFrom(null, decision.cloud);
+        delete this.settings.attachmentRelations[path];
         totals.localDeleted += 1;
       } else {
+        if (localItem && remoteItem && localItem.hash === remoteItem.hash && this.settings.syncAttachments) {
+          const paths = this.resolvedAttachmentPaths(localItem.file);
+          if (paths !== undefined) {
+            const known = this.settings.attachmentRelations[path];
+            const signature = JSON.stringify(paths);
+            if (known === undefined) this.settings.attachmentRelations[path] = signature;
+            else if (known !== signature) {
+              await this.pushFile(localItem.file, remoteItem.version, false);
+            }
+          }
+        }
         states[path] = stateFrom(localItem, remoteSnapshot(remoteItem, tombstone));
       }
       delete this.settings.pendingDeletes.notes[path];
@@ -872,7 +923,10 @@ class AIBridgePlugin extends Plugin {
     if (!timestamp || (note.stat?.mtime || 0) > timestamp) return true;
     if (!this.settings.syncAttachments) return false;
     if (this.settings.retryAttachmentNotes.includes(note.path)) return true;
-    return this.getReferencedAttachments(note).some((attachment) => (attachment.stat?.mtime || 0) > timestamp);
+    const attachments = this.getReferencedAttachments(note);
+    const paths = this.resolvedAttachmentPaths(note, attachments);
+    if (paths !== undefined && JSON.stringify(paths) !== this.settings.attachmentRelations?.[note.path]) return true;
+    return attachments.some((attachment) => (attachment.stat?.mtime || 0) > timestamp);
   }
 
   async syncAll(showNotice = false, options = {}) {
@@ -1065,6 +1119,7 @@ class AIBridgeSettingTab extends PluginSettingTab {
         .setPlaceholder(this.plugin.t("workerUrl.placeholder"))
         .setValue(this.plugin.settings.workerUrl || "")
         .onChange(async (value) => {
+          if (this.plugin.settings.workerUrl !== value.trim()) this.plugin.settings.attachmentRelations = {};
           this.plugin.settings.workerUrl = value.trim();
           await this.plugin.persistSettings();
         }));

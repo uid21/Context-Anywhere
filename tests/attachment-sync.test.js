@@ -42,3 +42,40 @@ test("a failed attachment leaves its note successful and eligible for a later in
   assert.deepEqual(saved.retryAttachmentNotes, []);
   assert.equal((await plugin.syncAll(false, { changedOnly: true })).ok, 0);
 });
+
+test("two-way sync observes a receiving vault first, then publishes changed native link destinations", async () => {
+  const plugin = new Plugin();
+  const note = { path: "one.md", stat: { mtime: 1 } };
+  let cache = null, targets = [], attempts = 0, offline = true;
+  const settings = { syncAttachments: true, attachmentRelations: {}, syncState: { notes: {} }, pendingDeletes: { notes: {} } };
+  Object.assign(plugin, {
+    settings, shouldMirror: () => true, shouldMirrorPath: () => true,
+    app: { vault: { getMarkdownFiles: () => [note] }, metadataCache: { getFileCache: () => cache } },
+    localNoteSnapshot: async () => ({ file: note, hash: "same", mtime: 1 }),
+    getReferencedAttachments: () => targets.map(path => ({ path })),
+    pushFile: async (_file, version, includeAttachments) => {
+      assert.equal(version, 4);
+      assert.equal(includeAttachments, false);
+      attempts++;
+      if (offline) throw Error("offline");
+      settings.attachmentRelations[note.path] = JSON.stringify(targets);
+    },
+  });
+  const run = () => plugin.syncNotes({ notes: [{ path: note.path, hash: "same", version: 4 }], deletedNotes: [] }, {});
+  await run();
+  assert.deepEqual(settings.attachmentRelations, {});
+  cache = {};
+  targets = ["one/pic.png"];
+  await run();
+  assert.equal(attempts, 0);
+  targets = ["two/pic.png"];
+  await assert.rejects(run(), /offline/);
+  assert.equal(settings.attachmentRelations[note.path], '["one/pic.png"]');
+  offline = false;
+  await run();
+  await run();
+  assert.equal(attempts, 2);
+  targets = [];
+  await run();
+  assert.equal(settings.attachmentRelations[note.path], "[]");
+});

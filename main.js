@@ -676,6 +676,7 @@ function normalizeSettings(raw = {}) {
     lastPeriodicSyncAt: Math.max(0, Number(merged.lastPeriodicSyncAt) || 0),
     retryAttachmentNotes: Array.isArray(raw == null ? void 0 : raw.retryAttachmentNotes) ? raw.retryAttachmentNotes.filter((path) => typeof path === "string") : [],
     oneWayAssetHashes: recordObject(raw == null ? void 0 : raw.oneWayAssetHashes),
+    attachmentRelations: recordObject(raw == null ? void 0 : raw.attachmentRelations),
     bidirectionalEnabled: merged.bidirectionalEnabled === true,
     deviceId: String(merged.deviceId || "").trim(),
     deviceName: String(merged.deviceName || "").trim(),
@@ -791,6 +792,7 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
     this.locale = detectLocale(import_obsidian.getLanguage);
     this.t = createTranslator(this.locale);
     this.timers = /* @__PURE__ */ new Map();
+    this.pendingMetadata = /* @__PURE__ */ new Set();
     this.inFlightNotes = /* @__PURE__ */ new Map();
     this.inFlightAssets = /* @__PURE__ */ new Map();
     this.fullSyncPromise = null;
@@ -810,8 +812,23 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
       });
     });
     this.addSettingTab(new AIBridgeSettingTab(this.app, this));
-    this.registerEvent(this.app.vault.on("create", (file) => this.handleVaultChange(file)));
-    this.registerEvent(this.app.vault.on("modify", (file) => this.handleVaultChange(file)));
+    const noteChanged = (file) => {
+      if (this.shouldMirror(file)) this.pendingMetadata.add(file.path);
+      this.handleVaultChange(file);
+    };
+    this.registerEvent(this.app.vault.on("create", noteChanged));
+    this.registerEvent(this.app.vault.on("modify", noteChanged));
+    this.registerEvent(this.app.metadataCache.on("changed", (file) => {
+      this.pendingMetadata.delete(file.path);
+    }));
+    this.registerEvent(this.app.metadataCache.on("resolve", (file) => {
+      if (!this.settings.syncAttachments || !this.shouldMirror(file) || !this.ready()) return;
+      const known = this.settings.attachmentRelations[file.path];
+      const paths = this.resolvedAttachmentPaths(file);
+      if (paths === void 0 || JSON.stringify(paths) === known) return;
+      if (this.settings.bidirectionalEnabled) this.queueBidirectionalSync();
+      else if (this.settings.syncOnChange) this.queueNote(file);
+    }));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
       if (this.applyingRemote) return;
       if (this.settings.bidirectionalEnabled) {
@@ -993,6 +1010,11 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
     }
     return Array.from(found.values());
   }
+  resolvedAttachmentPaths(file, attachments) {
+    var _a;
+    if (!this.settings.syncAttachments || ((_a = this.pendingMetadata) == null ? void 0 : _a.has(file.path)) || !this.app.metadataCache.getFileCache(file)) return void 0;
+    return (attachments != null ? attachments : this.getReferencedAttachments(file)).map((target) => target.path).sort();
+  }
   async uploadAttachment(note, attachment, baseVersion = 0, options = {}) {
     const path = attachment.path;
     const source = note.path;
@@ -1057,17 +1079,18 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
     );
   }
   async pushFileNow(file, baseVersion = 0, includeAttachments = true) {
-    var _a;
+    var _a, _b, _c;
     const path = file.path;
     const mtime = ((_a = file.stat) == null ? void 0 : _a.mtime) || Date.now();
     const content = await this.app.vault.read(file);
     const attachments = this.settings.syncAttachments ? this.getReferencedAttachments(file) : null;
+    const attachmentPaths = this.resolvedAttachmentPaths(file, attachments);
     const response = await this.api("/note", {
       method: "PUT",
       body: JSON.stringify({
         path,
         content,
-        attachmentPaths: this.app.metadataCache.getFileCache(file) ? attachments == null ? void 0 : attachments.map((attachment) => attachment.path) : void 0,
+        attachmentPaths,
         mtime,
         deviceId: this.settings.deviceId,
         baseVersion
@@ -1075,7 +1098,15 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
     });
     if (response.status < 200 || response.status >= 300) throw new Error(`HTTP ${response.status}`);
     const totals = { uploaded: 0, skipped: 0, attachmentFailures: 0 };
-    if (!this.settings.syncAttachments || !includeAttachments) return { ...totals, remote: responseJson(response) };
+    if (!this.settings.syncAttachments) return { ...totals, remote: responseJson(response) };
+    const relations = (_c = (_b = this.settings).attachmentRelations) != null ? _c : _b.attachmentRelations = {};
+    const signature = attachmentPaths === void 0 ? null : JSON.stringify(attachmentPaths);
+    const relationChanged = relations[path] !== signature;
+    relations[path] = signature;
+    if (!includeAttachments || attachmentPaths === void 0) {
+      if (relationChanged) await this.persistSettings();
+      return { ...totals, remote: responseJson(response) };
+    }
     let receiptChanged = false;
     for (const attachment of attachments || []) {
       try {
@@ -1093,10 +1124,11 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
     if (retryChanged) {
       this.settings.retryAttachmentNotes = totals.attachmentFailures ? [...retry, path] : retry.filter((item) => item !== path);
     }
-    if (receiptChanged || retryChanged) await this.persistSettings();
+    if (relationChanged || receiptChanged || retryChanged) await this.persistSettings();
     return { ...totals, remote: responseJson(response) };
   }
   async deleteRemote(path, options = {}) {
+    var _a;
     if (!this.ready() || !this.shouldMirrorPath(path)) return;
     const params = new URLSearchParams({
       path,
@@ -1107,6 +1139,10 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
     const response = await this.api(`/note?${params.toString()}`, { method: "DELETE" });
     if (response.status !== 404 && (response.status < 200 || response.status >= 300)) {
       throw new Error(`HTTP ${response.status}`);
+    }
+    if (Object.hasOwn((_a = this.settings.attachmentRelations) != null ? _a : {}, path)) {
+      delete this.settings.attachmentRelations[path];
+      await this.persistSettings();
     }
     return responseJson(response);
   }
@@ -1251,6 +1287,7 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
       } else if (decision.action === "download") {
         const note = remoteContent || await this.readRemoteNote(path);
         const written = await this.writeRemoteNote(path, note.content);
+        delete this.settings.attachmentRelations[path];
         states[path] = stateFrom(written, { ...remoteItem, hash: note.hash || remoteItem.hash });
         totals.downloaded += 1;
       } else if (decision.action === "deleteRemote") {
@@ -1261,8 +1298,20 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
       } else if (decision.action === "deleteLocal") {
         if (localItem) await this.deleteLocalFile(localItem.file);
         states[path] = stateFrom(null, decision.cloud);
+        delete this.settings.attachmentRelations[path];
         totals.localDeleted += 1;
       } else {
+        if (localItem && remoteItem && localItem.hash === remoteItem.hash && this.settings.syncAttachments) {
+          const paths = this.resolvedAttachmentPaths(localItem.file);
+          if (paths !== void 0) {
+            const known = this.settings.attachmentRelations[path];
+            const signature = JSON.stringify(paths);
+            if (known === void 0) this.settings.attachmentRelations[path] = signature;
+            else if (known !== signature) {
+              await this.pushFile(localItem.file, remoteItem.version, false);
+            }
+          }
+        }
         states[path] = stateFrom(localItem, remoteSnapshot(remoteItem, tombstone));
       }
       delete this.settings.pendingDeletes.notes[path];
@@ -1415,11 +1464,14 @@ var AIBridgePlugin = class extends import_obsidian.Plugin {
     return this.bidirectionalPromise;
   }
   noteChangedSince(note, timestamp) {
-    var _a;
+    var _a, _b;
     if (!timestamp || (((_a = note.stat) == null ? void 0 : _a.mtime) || 0) > timestamp) return true;
     if (!this.settings.syncAttachments) return false;
     if (this.settings.retryAttachmentNotes.includes(note.path)) return true;
-    return this.getReferencedAttachments(note).some((attachment) => {
+    const attachments = this.getReferencedAttachments(note);
+    const paths = this.resolvedAttachmentPaths(note, attachments);
+    if (paths !== void 0 && JSON.stringify(paths) !== ((_b = this.settings.attachmentRelations) == null ? void 0 : _b[note.path])) return true;
+    return attachments.some((attachment) => {
       var _a2;
       return (((_a2 = attachment.stat) == null ? void 0 : _a2.mtime) || 0) > timestamp;
     });
@@ -1597,6 +1649,7 @@ var AIBridgeSettingTab = class extends import_obsidian.PluginSettingTab {
       text: this.plugin.t("settings.intro")
     });
     new import_obsidian.Setting(containerEl).setName(this.plugin.t("workerUrl.name")).setDesc(this.plugin.t("workerUrl.desc")).addText((text) => text.setPlaceholder(this.plugin.t("workerUrl.placeholder")).setValue(this.plugin.settings.workerUrl || "").onChange(async (value) => {
+      if (this.plugin.settings.workerUrl !== value.trim()) this.plugin.settings.attachmentRelations = {};
       this.plugin.settings.workerUrl = value.trim();
       await this.plugin.persistSettings();
     }));
