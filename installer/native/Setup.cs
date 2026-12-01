@@ -114,6 +114,7 @@ namespace ContextAnywhereSetup {
     readonly Button connectionPrimary=new Button(),connectionBack=new Button();
     readonly WrapPanel connectionSteps=new WrapPanel();
     readonly StackPanel connectionFields=new StackPanel(),tokenArea=new StackPanel();
+    readonly StackPanel chatGptSkills=new StackPanel(),otherClientSkills=new StackPanel();
     Button tokenButton;Rpc rpc;Func<string,Dictionary<string,object>,Task<Dictionary<string,object>>> send;Dictionary<string,object> state=new Dictionary<string,object>();
     int step,connectionStep;bool busy,ready,started,dark,initializing;
     readonly bool startBackend;
@@ -528,6 +529,8 @@ namespace ContextAnywhereSetup {
       connectionSteps.Margin=new Thickness(0,0,0,16);p.Children.Add(connectionSteps);
       connectionTitle.FontSize=20;connectionTitle.FontWeight=FontWeights.SemiBold;connectionTitle.TextWrapping=TextWrapping.Wrap;connectionTitle.Margin=new Thickness(0,0,0,10);p.Children.Add(connectionTitle);connectionHint.TextWrapping=TextWrapping.Wrap;connectionHint.SetResourceReference(TextBlock.ForegroundProperty,"Muted");connectionHint.Margin=new Thickness(0,0,0,16);p.Children.Add(connectionHint);p.Children.Add(connectionFields);
       text.Add("mcpUrl",new TextBox{IsReadOnly=true,Margin=new Thickness(0,0,0,16)});text.Add("appName",new TextBox{Text="Context Anywhere",Margin=new Thickness(0,0,0,16)});
+      Guide(chatGptSkills,"添加 Obsidian 官方技能（可选）","https://chatgpt.com/plugins/plugins_6aee4fde227881919d61b034b1c31096");
+      Guide(otherClientSkills,"查看 Obsidian 技能支持的客户端","https://obsidian.md/help/connectors");
       connectionReadKey.SelectedValuePath="Tag";connectionReadKey.Margin=new Thickness(0,0,0,8);
       connectionKeyFields.Children.Add(Label("选择读取密码"));connectionKeyFields.Children.Add(connectionReadKey);
       Localize(()=>AutomationProperties.SetName(connectionReadKey,L.T("选择读取密码")));
@@ -615,7 +618,13 @@ namespace ContextAnywhereSetup {
         connectionFields.Children.Add(connectionKeyFields);
         connectionPrimary.Content=L.T("复制授权密码");
       }
-      else{connectionTitle.Text=L.T("回到 AI 完成连接");connectionHint.Text=gpt?L.T("在浏览器完成授权和插件安装，然后在聊天中输入 @ 选择插件，试着读取一篇笔记。"):L.T("在客户端完成 OAuth 授权，再尝试读取一篇笔记。");connectionPrimary.Content=L.T("重新复制连接信息");}
+      else{
+        connectionTitle.Text=L.T("回到 AI 完成连接");
+        connectionHint.Text=gpt?L.T("在浏览器完成授权和插件安装，然后在聊天中输入 @ 选择插件，试着读取一篇笔记。"):L.T("在客户端完成 OAuth 授权，再尝试读取一篇笔记。");
+        connectionPrimary.Content=L.T("重新复制连接信息");
+        if(gpt)connectionFields.Children.Add(chatGptSkills);
+        else if(!GeminiSelected)connectionFields.Children.Add(otherClientSkills);
+      }
       if(step==4){scroll.ScrollToTop();UiMotion.FadeIn(connectionTitle);UiMotion.FadeIn(connectionHint);UiMotion.FadeIn(connectionFields);}
       RefreshEnabled();
     }

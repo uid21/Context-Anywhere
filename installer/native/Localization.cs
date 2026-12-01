@@ -249,6 +249,8 @@ namespace ContextAnywhereSetup {
       {"客户端的认证方式选择 OAuth。","Choose OAuth authentication in your client."},
       {"复制授权密码","Copy authorization password"},
       {"回到 AI 完成连接","Return to your AI to finish"},
+      {"添加 Obsidian 官方技能（可选）","Add official Obsidian skills (optional)"},
+      {"查看 Obsidian 技能支持的客户端","See which clients support Obsidian skills"},
       {"在浏览器完成授权和插件安装，然后在聊天中输入 @ 选择插件，试着读取一篇笔记。","Finish authorization and plugin installation in your browser. Then type @ in a chat to select the plugin and try reading a note."},
       {"在客户端完成 OAuth 授权，再尝试读取一篇笔记。","Finish OAuth authorization in your client, then try reading a note."},
       {"重新复制连接信息","Copy connection details again"},
