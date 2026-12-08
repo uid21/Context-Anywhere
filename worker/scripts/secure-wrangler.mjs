@@ -17,9 +17,9 @@ function verifyPublishedEntry(name, version, sha256) {
 
 export function secureWrangler() {
   assertSafeRuntime();
-  // Wrangler uses the external Undici release. Miniflare ships a fixed IP address parser.
-  const cli = verifyPublishedEntry('wrangler', '4.166.0', '0d064b8bde1073900f1337aec71c76732007fe1408a2654dda99f9ffe51bd873');
-  const miniflare = verifyPublishedEntry('miniflare', '5.20261119.0-beta', 'd231b99642a507865a336a5d175630e7c5c4ad5aeaec025e72927c4fe86ae195');
+  // Wrangler uses the external Undici release. Both published entries include the WebSocket pong fix.
+  const cli = verifyPublishedEntry('wrangler', '4.171.1', '9e7e59ba2e68b148b2c88d7854acd628c384c5c57a80a445e20d120f91a3d6f7');
+  const miniflare = verifyPublishedEntry('miniflare', '5.20261203.0-beta', 'ad5f4faa966ce29608aa59d7790273ad3e500550d016170d41550188d881a86b');
   const cliRequire = createRequire(cli);
   const miniflareRequire = createRequire(miniflare);
   assert.equal(cliRequire('undici/package.json').version, '7.30.2');

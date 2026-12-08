@@ -20,6 +20,6 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "2.4.0",
-    "wrangler": "4.166.0"
+    "wrangler": "4.171.1"
   }
 }
