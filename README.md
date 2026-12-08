@@ -2,7 +2,7 @@
 
 **English** · [中文](README.zh-CN.md)
 
-Tools should do what they are best at: write in Obsidian, ask directly in any remote AI, and read from any device—even when the computer holding your vault is powered off. **Context Anywhere syncs your selected notes to your own Cloudflare account so both you and your AI can access them from the web or your phone.**
+Tools should do what they are best at: write in Obsidian, ask directly in any remote AI, and read from any device—**even when the computer holding your vault is powered off**. **Context Anywhere syncs your selected notes to your own Cloudflare account so both you and your AI can access them from the web or your phone.**
 
 Any AI client that supports custom remote MCP—whether a web app, mobile app, or a harness agent on another machine—can read your knowledge base and collaborate with you without tying your vault and AI to the same device.
 

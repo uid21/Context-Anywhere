@@ -13,3 +13,8 @@ installer/.tools/
 worker/.wrangler-dry-run/
 .codex/
 AGENTS.md
+docs/*
+!/docs/PROTOCOL.md
+!/docs/manual-setup.zh-CN.md
+!/docs/manual-setup.md
+!/docs/deploy-with-agent.zh-CN.md

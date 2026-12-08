@@ -114,7 +114,7 @@ function renderAuthorizationPage(request, client, csrf, error = "", status = 200
   <main>
     <h1>授权读取 AI 镜像</h1>
     <p><strong>${clientName}</strong> 请求只读访问独立的 Obsidian AI Mirror。</p>
-    <p class="scope">权限：搜索和读取已筛选上传的笔记与允许的附件。不能写入镜像，也不能访问加密主库。</p>
+    <p class="scope">权限：搜索和读取已筛选上传的笔记与允许的附件。</p>
     ${errorBlock}
     <form method="post" action="${action}">
       <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">

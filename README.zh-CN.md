@@ -2,7 +2,7 @@
 
 [English](README.md) · **中文**
 
-工具当各司其职，在 Obsidian 里记，直接在任何远端 AI 里问，在任何地点、设备上看，存放原始知识库的设备直接关机。**Context Anywhere 把你选中的笔记同步到自己的 Cloudflare 账号，让你和 AI 从手机或网页也能读到。** 
+工具当各司其职，在 Obsidian 里记，直接在任何远端 AI 里问，在任何地点、设备上看，**存放原始知识库的设备直接关机**。**Context Anywhere 把你选中的笔记同步到自己的 Cloudflare 账号，让你和 AI 从手机或网页也能读到。**
 
 让任意支持自定义MCP的AI 无论网页，APP 或是其他设备上的 harness agent 能够访问你的知识库，随时随地让AI利用你的知识库跟你协作，无需Vault和AI必须在同一台设备上。
 

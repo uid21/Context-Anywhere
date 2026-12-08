@@ -65,6 +65,10 @@ The service publishes a complete relation with the note. A successful relation-o
 
 `PUT /asset?path=<attachment-path>&note=<note-path>` sends the raw file bytes. The request includes the attachment MIME type as `Content-Type` and its modification time as `X-Mirror-Mtime`.
 
+Repeating a valid upload with the same content and MIME type returns the existing version and `unchanged: true`. The source note must still reference the attachment. Version, timestamp, tombstone and PDF opt-in checks also apply to repeats.
+
+A writer that has already uploaded a file can send an empty `POST` to the same URL with the same content type and sync headers plus `X-Mirror-Check-Hash` (lowercase hexadecimal SHA-256). A `200` response with the matching hash and `unchanged: true` confirms the file without transferring its bytes. A `412` response with `bodyRequired: true` and a version asks the client to upload the bytes using that version as its base. A `409` indicates a conflict. An older Worker can return `404` or `405` for the probe, in which case the client uses its ordinary PUT.
+
 `DELETE /asset?path=<vault-relative-path>` removes an attachment. A `404` response is accepted as already removed.
 
 The service must validate tokens, paths, MIME types, and size limits independently. Never trust a client-side filter as the only security boundary.
