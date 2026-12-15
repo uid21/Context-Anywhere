@@ -13,7 +13,7 @@
     "test:integration": "node --test integration/*.test.mjs"
   },
   "dependencies": {
-    "@cloudflare/workers-oauth-provider": "^0.10.3",
+    "@cloudflare/workers-oauth-provider": "^0.10.6",
     "@modelcontextprotocol/server": "2.4.0",
     "obsidian-ai-bridge": "file:..",
     "zod": "4.6.7"
@@ -21,5 +21,9 @@
   "devDependencies": {
     "@modelcontextprotocol/client": "2.4.0",
     "wrangler": "4.171.1"
+  },
+  "overrides": {
+    "undici": "7.30.5",
+    "ws": "8.23.2"
   }
 }

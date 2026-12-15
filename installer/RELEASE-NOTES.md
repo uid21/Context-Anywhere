@@ -1,3 +1,8 @@
+## Windows setup 1.1.2
+
+- Bundle the Node.js 22.24.0 security release with its updated TLS and HTTP dependencies.
+- Include AI Bridge 0.9.0 and the Worker limit on OAuth dynamic registration request bodies. Client metadata discovery now requires a direct HTTPS response.
+
 ## Windows setup 1.1.1
 
 - Ship the Worker with MCP TypeScript SDK 2.4.0, which updates the bundled URI validator.

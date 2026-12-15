@@ -37,7 +37,7 @@ test('the published Wrangler CLI and Miniflare load the same fixed Undici', () =
   const cli = secureWrangler();
   const source = readFileSync(cli, 'utf8');
   assert.doesNotMatch(source, /node_modules\/\.pnpm\/undici@/);
-  assert.equal(miniflareRequire('undici/package.json').version, '7.30.2');
+  assert.equal(miniflareRequire('undici/package.json').version, '7.30.5');
   // Read the installed CLI's HTTP client without invoking its main.
   const probe = new Module(cli);
   probe.filename = cli;
@@ -47,8 +47,8 @@ test('the published Wrangler CLI and Miniflare load the same fixed Undici', () =
 });
 
 test('obsolete runtimes fail closed', () => {
-  for (const version of ['22.23.4', '24.22.2', '26.13.0', '20.19.0']) assert.throws(() => assertSafeRuntime(version), /security runtime/);
-  for (const version of ['22.23.5', '24.22.3', '26.13.1']) assert.doesNotThrow(() => assertSafeRuntime(version));
+  for (const version of ['22.23.5', '24.23.0', '26.14.0', '20.19.0']) assert.throws(() => assertSafeRuntime(version), /security runtime/);
+  for (const version of ['22.24.0', '24.24.0', '26.15.0']) assert.doesNotThrow(() => assertSafeRuntime(version));
 });
 
 for (const [name, fetcher] of [['Node built-in fetch', fetch], ['Wrangler/Miniflare Undici', undici.fetch]]) {

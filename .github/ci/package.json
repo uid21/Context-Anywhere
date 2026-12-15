@@ -4,7 +4,7 @@
   "type": "module",
   "description": "Unbundled official GitHub SDKs, installed from this lockfile and run with the verified project Node runtime.",
   "engines": {
-    "node": "22.23.5"
+    "node": "22.24.0"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
@@ -16,7 +16,7 @@
     "@actions/core": "3.0.1"
   },
   "overrides": {
-    "undici@^6": "6.29.1",
+    "undici@^6": "6.29.2",
     "@sigstore/sign": {
       "@sigstore/core": "3.2.1"
     }

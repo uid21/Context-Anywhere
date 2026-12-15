@@ -143,8 +143,8 @@ test('packaged wizard survives hostile HTTPS, then authenticates and uploads the
   });
   assert.equal((await rpc('state')).result.version, setupVersion);
   const runtime = JSON.parse(await readFile(runtimeReport));
-  assert.equal(runtime.node, '22.23.5');
-  assert.equal(runtime.undici, '6.29.1');
+  assert.equal(runtime.node, '22.24.0');
+  assert.equal(runtime.undici, '6.29.2');
   assert.equal(path.resolve(runtime.path), path.resolve(bundle, 'runtime/node.exe'));
   for (const mode of ['certificate', 'encoding']) {
     attack = mode;

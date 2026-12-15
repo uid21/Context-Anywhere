@@ -22,12 +22,12 @@ export function secureWrangler() {
   const miniflare = verifyPublishedEntry('miniflare', '5.20261203.0-beta', 'ad5f4faa966ce29608aa59d7790273ad3e500550d016170d41550188d881a86b');
   const cliRequire = createRequire(cli);
   const miniflareRequire = createRequire(miniflare);
-  assert.equal(cliRequire('undici/package.json').version, '7.30.2');
+  assert.equal(cliRequire('undici/package.json').version, '7.30.5');
   assert.equal(miniflareRequire.resolve('undici'), cliRequire.resolve('undici'));
   return cli;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   secureWrangler();
-  console.log('Verified published Wrangler and Miniflare entries and shared Undici 7.30.2.');
+  console.log('Verified published Wrangler and Miniflare entries and shared Undici 7.30.5.');
 }
